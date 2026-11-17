@@ -119,6 +119,12 @@ configuration advertises constrained BCP-004-01 Receiver Caps. With
 | Audio | `audio/x-raw,format=…,rate=…,channels=…` | all | MXL: `F32LE`. RTP/UDP: ST 2110-30 `S24BE` (L24) and `S16BE` (L16). |
 | Data (ANC) | `meta/x-st-2038,framerate=…` | all | `framerate` is required; add it with a capsfilter if necessary. |
 
+The `caps` property also constrains the element's pad caps, before and after
+activation, except on an unconstrained `nmossrc`, where it is a hint. Fields
+and caps features that a transport file cannot carry, such as `alignment`,
+`pixel-aspect-ratio` and `memory:NVMM`, are enforced only through the `caps`
+property.
+
 ### How Properties Are Combined
 
 When `transport-file*` is set alongside other properties, the element applies
@@ -129,7 +135,7 @@ these rules to construct the configuring transport file sent to the daemon:
 | Identity | `sender-name` / `receiver-name`, `mxl-flow-id`, `mxl-domain-id` | **Apply property value.** The element writes the property value into the configuring transport file, replacing the supplied value if present. |
 | Human-readable metadata | `label`, `description`, `group-hint` | **Apply property value.** The element writes the property value into the configuring transport file, replacing the supplied value if present. |
 | Receiver capabilities | `receiver-caps-mode` | **Apply property value.** The element writes the selected Receiver Caps marker into the configuring transport file, replacing the supplied marker if present. |
-| Essence shape | `caps` | **Cross-check.** The caps must be compatible with the supplied file's essence. For MXL, the format family must agree; for RTP/UDP, the caps must intersect the SDP essence shape. Mismatch is a hard error at NULL→READY. |
+| Essence shape | `caps` | **Cross-check.** For MXL and RTP/UDP, the caps must intersect the supplied file's essence shape. Mismatch is a hard error at NULL→READY. After activation, the caps still constrain the element's pad caps. |
 | Bit rates | `format-bit-rate`, `transport-bit-rate` | **Cross-check or apply property values.** A missing bit rate is approximated separately for the SDP and property values. If the SDP and properties both specify bit rates, the resulting values must agree; if only the properties do, the property-derived values are applied. |
 | RTP parameters | `transport-caps` | **Cross-check or apply property values.** Dynamic payload type, audio clock rate, and `a-ptime` / `a-maxptime` are applied to the configuring SDP. The remaining RTP and essence-shape fields must agree with the supplied SDP. |
 | Activation policy | `auto-activate` | **Not in the configuring transport file.** Selects self-starting or Controller-managed activation. |
@@ -148,9 +154,20 @@ ID would be a host configuration error, not a value that can be overridden.
 IS-05 activation values take precedence over corresponding start-up
 configuration. For a Sender, active `transport_params` are reflected in its
 `/transportfile`. For a Receiver, a Controller may also supply a
-`transport_file`. In either case, the active essence must remain compatible
-with `caps`; for example, an `nmossrc` configured for `v210` video rejects
-an activation carrying audio.
+`transport_file`. In either case, the active essence must match `caps`, or
+the activation fails. On an unconstrained Receiver, only the media type must
+match. For example, an `nmossrc` configured for `v210` video rejects an
+activation carrying audio.
+
+When the inner transport elements cannot handle the `caps` property's caps,
+the activation fails. When they do not produce those caps, they fail to
+negotiate when data arrives, and `nmossrc` replaces them with placeholder
+elements and posts a warning. With the gst-plugins-rs depayloaders, used with
+`transport=udp2` and for JPEG XS and ST 2110-40, that negotiation failure
+appears only in the debug log, and data stops. For audio with more than two
+channels, `nmossrc` outputs `channel-mask=0x0` on every transport, so its
+`caps` property can hold only `channel-mask=(bitmask)0x0` or no
+`channel-mask`.
 
 ## Lifecycle, Activation, and Property Changes
 

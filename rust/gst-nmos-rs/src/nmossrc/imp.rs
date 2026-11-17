@@ -689,6 +689,9 @@ impl NmosSrc {
     fn activate_inner(&self, bin: &gst::Bin, outcome: &InnerConfig) -> Result<(), anyhow::Error> {
         match outcome {
             InnerConfig::Real(transport) => {
+                let capsfilter_caps = constrained_receiver(transport)
+                    .then(|| self.settings.lock().unwrap().caps.clone())
+                    .flatten();
                 let new_inner = match transport {
                     TransportConfig::Mxl {
                         domain_path,
@@ -703,6 +706,7 @@ impl NmosSrc {
                                 flow_id,
                                 *format,
                                 capssetter_caps.as_ref(),
+                                capsfilter_caps.as_ref(),
                             )?;
                             let settings = self.settings.lock().unwrap();
                             inner::apply_mxl_src_inner_properties(
@@ -722,8 +726,12 @@ impl NmosSrc {
                     } => {
                         let capssetter_caps = udp_capssetter_caps(transport_file.as_deref(), media);
                         {
-                            let chain =
-                                inner::build_udpsrc(media, *variant, capssetter_caps.as_ref())?;
+                            let chain = inner::build_udpsrc(
+                                media,
+                                *variant,
+                                capssetter_caps.as_ref(),
+                                capsfilter_caps.as_ref(),
+                            )?;
                             let settings = self.settings.lock().unwrap();
                             inner::apply_udp_src_inner_properties(
                                 &CAT,
@@ -741,7 +749,7 @@ impl NmosSrc {
                         ..
                     } => {
                         let sdp = transport_file.as_deref().unwrap_or("");
-                        let chain = inner::build_nvdsudpsrc(media, sdp)?;
+                        let chain = inner::build_nvdsudpsrc(media, sdp, capsfilter_caps.as_ref())?;
                         let settings = self.settings.lock().unwrap();
                         inner::apply_nvdsudp_src_inner_properties(
                             &CAT,
@@ -963,6 +971,12 @@ impl NmosSrc {
             }
         }
 
+        let capsfilter_caps = match &plan.inner {
+            InnerConfig::Real(transport) if constrained_receiver(transport) => {
+                settings.caps.clone()
+            }
+            _ => None,
+        };
         let new_inner = match &plan.inner {
             InnerConfig::Real(TransportConfig::Mxl {
                 domain_path,
@@ -981,7 +995,13 @@ impl NmosSrc {
                     }
                 };
                 let settings = self.settings.lock().unwrap();
-                match inner::build_mxlsrc(domain_path, flow_id, *format, capssetter_caps.as_ref()) {
+                match inner::build_mxlsrc(
+                    domain_path,
+                    flow_id,
+                    *format,
+                    capssetter_caps.as_ref(),
+                    capsfilter_caps.as_ref(),
+                ) {
                     Ok(chain) => {
                         inner::apply_mxl_src_inner_properties(
                             &CAT,
@@ -1006,7 +1026,12 @@ impl NmosSrc {
             }) => {
                 let capssetter_caps = udp_capssetter_caps(transport_file.as_deref(), media);
                 let settings = self.settings.lock().unwrap();
-                match inner::build_udpsrc(media, *variant, capssetter_caps.as_ref()) {
+                match inner::build_udpsrc(
+                    media,
+                    *variant,
+                    capssetter_caps.as_ref(),
+                    capsfilter_caps.as_ref(),
+                ) {
                     Ok(chain) => {
                         inner::apply_udp_src_inner_properties(
                             &CAT,
@@ -1031,7 +1056,7 @@ impl NmosSrc {
             }) => {
                 let settings = self.settings.lock().unwrap();
                 let sdp = transport_file.as_deref().unwrap_or("");
-                match inner::build_nvdsudpsrc(media, sdp) {
+                match inner::build_nvdsudpsrc(media, sdp, capsfilter_caps.as_ref()) {
                     Ok(chain) => {
                         inner::apply_nvdsudp_src_inner_properties(
                             &CAT,
@@ -1126,8 +1151,11 @@ fn build_fake_src_for_settings(settings: &Settings) -> Result<gst::Element, anyh
 ///
 /// For [`InnerConfig::Real`] plans, use the incoming activation transport
 /// file the same way as the real inner chain (unconstrained receivers skip
-/// `capssetter`; constrained ones advertise caps from the file). Otherwise
-/// fall back to [`fake_caps_from_settings`].
+/// `capssetter`; constrained ones advertise caps from the file, combined
+/// with the `caps` property that their `nmossrc-capsfilter` holds, and
+/// with the audio defaults of [`crate::essence_caps::caps_from`] for
+/// fields still missing). Otherwise fall back to
+/// [`fake_caps_from_settings`].
 ///
 /// Keeps the fake hop aligned with activation transport policy when
 /// inner-chain shape differs from the element `caps` property. Sticky
@@ -1137,21 +1165,43 @@ fn intermediate_fake_src_caps(
     plan: &ActivationPlan,
     snapshot: &Settings,
 ) -> Result<Option<gst::Caps>, anyhow::Error> {
-    match &plan.inner {
-        InnerConfig::Real(TransportConfig::Mxl { transport_file, .. }) => {
-            mxl_capssetter_caps(transport_file.as_deref())
+    let InnerConfig::Real(transport) = &plan.inner else {
+        return fake_caps_from_settings(snapshot);
+    };
+    let transport_caps = match transport {
+        TransportConfig::Mxl { transport_file, .. } => {
+            mxl_capssetter_caps(transport_file.as_deref())?
         }
-        InnerConfig::Real(TransportConfig::Udp {
+        TransportConfig::Udp {
             transport_file,
             media,
             ..
-        }) => Ok(udp_capssetter_caps(transport_file.as_deref(), media)),
-        InnerConfig::Real(TransportConfig::NvDsUdp { media, .. }) => {
-            // No capssetter hop on nvdsudp — essence caps are set on nvdsudpsrc.
-            Ok(Some(crate::essence_caps::with_channel_mask(&media.caps)))
+        } => udp_capssetter_caps(transport_file.as_deref(), media),
+        // No capssetter hop on nvdsudp — essence caps are set on nvdsudpsrc.
+        TransportConfig::NvDsUdp { media, .. } => {
+            Some(crate::essence_caps::with_channel_mask(&media.caps))
         }
-        _ => fake_caps_from_settings(snapshot),
+    };
+    if !constrained_receiver(transport) {
+        return Ok(transport_caps);
     }
+    let Some(transport_caps) = transport_caps else {
+        return Ok(None);
+    };
+    let caps =
+        crate::essence_caps::intersect_with_property(&transport_caps, snapshot.caps.as_ref());
+    if caps.is_empty() {
+        return Err(anyhow::anyhow!(
+            "`caps` `{}` do not intersect activation transport file essence caps \
+             `{transport_caps}`",
+            snapshot
+                .caps
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+        ));
+    }
+    Ok(Some(crate::essence_caps::caps_from(&caps, None)))
 }
 
 /// Whether an MXL `flow_def` transport file carries the unconstrained
@@ -1166,6 +1216,23 @@ fn mxl_indicates_unconstrained_receiver_caps(text: &str) -> bool {
             );
         })
         .unwrap_or(false)
+}
+
+/// Whether the real chain's transport file leaves the receiver constrained,
+/// that is, it has no unconstrained Receiver Caps marker. A constrained
+/// receive chain ends in `nmossrc-capsfilter` holding the `caps` property;
+/// on an unconstrained receiver the property is a hint.
+fn constrained_receiver(transport: &TransportConfig) -> bool {
+    match transport {
+        TransportConfig::Mxl { transport_file, .. } => !transport_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(mxl_indicates_unconstrained_receiver_caps),
+        TransportConfig::Udp { transport_file, .. }
+        | TransportConfig::NvDsUdp { transport_file, .. } => !transport_file
+            .as_deref()
+            .is_some_and(crate::sdp::indicates_unconstrained_receiver_caps),
+    }
 }
 
 /// Caps for the optional MXL inner `capssetter`. When the effective
@@ -1679,6 +1746,133 @@ mod tests {
         assert_eq!(
             intermediate_fake_src_caps(&plan, &snapshot).expect("fake plan"),
             Some(caps),
+        );
+    }
+
+    const V210_FLOW_DEF: &str = r#"{
+        "format":"urn:x-nmos:format:video",
+        "media_type":"video/v210",
+        "grain_rate":{"numerator":25,"denominator":1},
+        "frame_width":1920,
+        "frame_height":1080
+    }"#;
+
+    const STEREO_FLOW_DEF: &str = r#"{
+        "format":"urn:x-nmos:format:audio",
+        "media_type":"audio/float32",
+        "sample_rate":{"numerator":48000,"denominator":1},
+        "channel_count":2
+    }"#;
+
+    const UYVP_SDP: &str = concat!(
+        "v=0\r\n",
+        "o=- 1 0 IN IP4 192.0.2.10\r\n",
+        "s=Example\r\n",
+        "t=0 0\r\n",
+        "m=video 5004 RTP/AVP 96\r\n",
+        "c=IN IP4 239.2.2.2/64\r\n",
+        "a=rtpmap:96 raw/90000\r\n",
+        "a=fmtp:96 sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=25/1; depth=10\r\n",
+    );
+
+    fn snapshot_with_caps(caps: &str) -> Settings {
+        use std::str::FromStr;
+        Settings {
+            caps: Some(gst::Caps::from_str(caps).expect("caps")),
+            ..Settings::default()
+        }
+    }
+
+    fn assert_par_1_1(caps: Option<gst::Caps>) {
+        let caps = caps.expect("constrained receiver must pin fake-hop caps");
+        assert_eq!(
+            caps.structure(0)
+                .expect("structure")
+                .get::<gst::Fraction>("pixel-aspect-ratio")
+                .ok(),
+            Some(gst::Fraction::new(1, 1)),
+            "caps: {caps}"
+        );
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_mxl_constrained_applies_caps_property() {
+        init_gst();
+        let snapshot = snapshot_with_caps(
+            "video/x-raw,format=v210,width=1920,height=1080,framerate=25/1,pixel-aspect-ratio=1/1",
+        );
+        assert_par_1_1(
+            intermediate_fake_src_caps(&mxl_activation_plan(V210_FLOW_DEF), &snapshot)
+                .expect("constrained mxl"),
+        );
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_udp_constrained_applies_caps_property() {
+        init_gst();
+        let snapshot = snapshot_with_caps(
+            "video/x-raw,format=UYVP,width=1920,height=1080,framerate=25/1,pixel-aspect-ratio=1/1",
+        );
+        assert_par_1_1(
+            intermediate_fake_src_caps(&udp_activation_plan(UYVP_SDP), &snapshot)
+                .expect("constrained udp"),
+        );
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_nvdsudp_constrained_applies_caps_property() {
+        init_gst();
+        let snapshot = snapshot_with_caps(
+            "video/x-raw,format=UYVP,width=1920,height=1080,framerate=25/1,pixel-aspect-ratio=1/1",
+        );
+        let plan = ActivationPlan {
+            inner: InnerConfig::Real(TransportConfig::NvDsUdp {
+                media: crate::sdp::parse_sdp(UYVP_SDP).expect("parse sdp"),
+                transport_file: Some(UYVP_SDP.to_owned()),
+            }),
+            ack: ActivationAck::Success,
+        };
+        assert_par_1_1(intermediate_fake_src_caps(&plan, &snapshot).expect("constrained nvdsudp"));
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_mxl_audio_keeps_property_channel_order() {
+        init_gst();
+        let snapshot = snapshot_with_caps(
+            "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved,\
+             channel-order=(string)\"SMPTE2110.(U02)\"",
+        );
+        let caps = intermediate_fake_src_caps(&mxl_activation_plan(STEREO_FLOW_DEF), &snapshot)
+            .expect("constrained mxl audio")
+            .expect("Some");
+        let s = caps.structure(0).expect("structure");
+        assert_eq!(s.get::<&str>("channel-order").unwrap(), "SMPTE2110.(U02)");
+        assert!(!s.has_field("channel-mask"), "caps: {caps}");
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_mxl_audio_without_caps_property_has_default_channel_order() {
+        init_gst();
+        let caps =
+            intermediate_fake_src_caps(&mxl_activation_plan(STEREO_FLOW_DEF), &Settings::default())
+                .expect("constrained mxl audio")
+                .expect("Some");
+        let s = caps.structure(0).expect("structure");
+        assert_eq!(s.get::<&str>("channel-order").unwrap(), "SMPTE2110.(ST)");
+        assert!(!s.has_field("channel-mask"), "caps: {caps}");
+    }
+
+    #[test]
+    fn intermediate_fake_src_caps_udp_unconstrained_ignores_caps_property() {
+        init_gst();
+        let unconstrained_sdp = format!("{UYVP_SDP}a=x-nvnmos-caps:96\r\n");
+        let snapshot = snapshot_with_caps(
+            "video/x-raw,format=UYVP,width=1920,height=1080,framerate=25/1,pixel-aspect-ratio=1/1",
+        );
+        assert!(
+            intermediate_fake_src_caps(&udp_activation_plan(&unconstrained_sdp), &snapshot)
+                .expect("unconstrained udp")
+                .is_none(),
         );
     }
 

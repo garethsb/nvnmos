@@ -66,6 +66,26 @@ pub(crate) fn without_features(caps: &gst::Caps) -> gst::Caps {
     out
 }
 
+/// The caps that satisfy both `transport` (essence caps from the transport
+/// file) and the `caps` property.
+///
+/// Without a property, returns `transport`. Otherwise intersects the two
+/// without caps features, keeping `transport`'s value order, and puts the
+/// property's caps features on the result. Fields that the transport file
+/// cannot carry, such as `pixel-aspect-ratio`, come from the property.
+/// The result is empty when the two conflict.
+pub(crate) fn intersect_with_property(
+    transport: &gst::Caps,
+    property: Option<&gst::Caps>,
+) -> gst::Caps {
+    let Some(property) = property else {
+        return transport.clone();
+    };
+    let caps = without_features(transport)
+        .intersect_with_mode(&without_features(property), gst::CapsIntersectMode::First);
+    overlay_features(&caps, Some(property))
+}
+
 fn audio_caps_from(caps: &gst::Caps, channel_order: Option<&str>) -> gst::Caps {
     let Some(s) = caps.structure(0) else {
         return caps.clone();
@@ -215,6 +235,70 @@ mod tests {
         let caps = gst::Caps::from_str("video/x-raw(memory:NVMM),format=UYVY").expect("caps");
         let out = without_features(&caps);
         assert!(out.features(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn intersect_with_property_without_property_is_transport() {
+        init_gst();
+        let transport = gst::Caps::from_str("video/x-raw,format=UYVP,width=1920,height=1080")
+            .expect("transport caps");
+        assert_eq!(intersect_with_property(&transport, None), transport);
+    }
+
+    #[test]
+    fn intersect_with_property_adds_property_field() {
+        init_gst();
+        let transport = gst::Caps::from_str("video/x-raw,format=UYVP,width=1920,height=1080")
+            .expect("transport caps");
+        let property =
+            gst::Caps::from_str("video/x-raw,format=UYVP,pixel-aspect-ratio=1/1").expect("caps");
+        let out = intersect_with_property(&transport, Some(&property));
+        let s = out.structure(0).expect("structure");
+        assert_eq!(s.get::<i32>("width").unwrap(), 1920);
+        assert_eq!(
+            s.get::<gst::Fraction>("pixel-aspect-ratio").unwrap(),
+            gst::Fraction::new(1, 1)
+        );
+    }
+
+    #[test]
+    fn intersect_with_property_takes_property_features() {
+        init_gst();
+        let transport =
+            gst::Caps::from_str("video/x-raw,format=UYVP,width=1920").expect("transport caps");
+        let property =
+            gst::Caps::from_str("video/x-raw(memory:NVMM),format=UYVP").expect("property caps");
+        let out = intersect_with_property(&transport, Some(&property));
+        assert!(out.features(0).unwrap().contains("memory:NVMM"));
+        assert_eq!(out.structure(0).unwrap().get::<i32>("width").unwrap(), 1920);
+    }
+
+    #[test]
+    fn intersect_with_property_keeps_transport_list_order() {
+        init_gst();
+        let transport = gst::Caps::from_str("meta/x-st-2038,alignment={ frame, packet, line }")
+            .expect("transport caps");
+        let property = gst::Caps::from_str("meta/x-st-2038,alignment={ line, packet, frame }")
+            .expect("property caps");
+        let out = intersect_with_property(&transport, Some(&property));
+        let alignments: Vec<String> = out
+            .structure(0)
+            .unwrap()
+            .get::<gst::List>("alignment")
+            .unwrap()
+            .iter()
+            .map(|v| v.get::<String>().unwrap())
+            .collect();
+        assert_eq!(alignments, ["frame", "packet", "line"]);
+    }
+
+    #[test]
+    fn intersect_with_property_conflict_is_empty() {
+        init_gst();
+        let transport =
+            gst::Caps::from_str("video/x-raw,format=UYVP,width=1920").expect("transport caps");
+        let property = gst::Caps::from_str("video/x-raw,format=RGB").expect("property caps");
+        assert!(intersect_with_property(&transport, Some(&property)).is_empty());
     }
 
     #[test]

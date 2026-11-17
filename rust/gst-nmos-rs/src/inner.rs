@@ -988,7 +988,8 @@ pub(crate) struct MxlSinkChain {
 #[derive(Debug)]
 pub(crate) struct MxlSrcChain {
     /// Wrapper element added to the outer bin (bare `mxlsrc` or a
-    /// sub-bin wrapping `mxlsrc ! capssetter`).
+    /// sub-bin wrapping `mxlsrc ! capssetter`, optionally followed by
+    /// `capsfilter`).
     pub bin: gst::Element,
     /// Inner source (`mxlsrc` inside [`Self::bin`]).
     pub transport: gst::Element,
@@ -1024,9 +1025,10 @@ pub(crate) struct NvDsUdpSinkChain {
 
 #[derive(Debug)]
 pub(crate) struct NvDsUdpSrcChain {
-    /// Inner `nvdsudpsrc` added directly to the outer bin (same object as [`Self::bin`]).
+    /// Element added to the outer bin: the bare `nvdsudpsrc`, or a sub-bin
+    /// wrapping `nvdsudpsrc ! capsfilter`.
     pub bin: gst::Element,
-    /// Same element as [`Self::bin`].
+    /// Inner `nvdsudpsrc` (the same element as [`Self::bin`] when bare).
     pub transport: gst::Element,
 }
 
@@ -1065,6 +1067,36 @@ fn prepend_sink_capsfilter(
     bin.add_pad(&ghost)
         .map_err(|e| anyhow!("adding ghost sink to inner bin: {e}"))?;
     Ok(())
+}
+
+/// Append a capsfilter that applies `nmossrc`'s `caps` property after
+/// `prev` in `bin`, and return its src pad for the caller to ghost. The
+/// link fails when `prev` cannot produce caps that satisfy `caps`.
+fn append_src_capsfilter(
+    bin: &gst::Bin,
+    prev: &gst::Element,
+    caps: &gst::Caps,
+) -> Result<gst::Pad, anyhow::Error> {
+    let capsfilter = gst::ElementFactory::make("capsfilter")
+        .name("nmossrc-capsfilter")
+        .property("caps", caps)
+        .build()
+        .context("creating capsfilter to apply the `caps` property")
+        .with_code(gst::CoreError::MissingPlugin)?;
+    bin.add(&capsfilter)
+        .map_err(|e| anyhow!("adding nmossrc-capsfilter: {e}"))?;
+    prev.link(&capsfilter)
+        .with_context(|| {
+            format!(
+                "linking `{}` to `nmossrc-capsfilter`: the chain cannot produce caps \
+                 that satisfy the `caps` property `{caps}`",
+                prev.name(),
+            )
+        })
+        .with_code(gst::CoreError::Negotiation)?;
+    capsfilter
+        .static_pad("src")
+        .ok_or_else(|| anyhow!("nmossrc-capsfilter missing src pad"))
 }
 
 /// Build the inner `mxlsink` for `nmossink`. Fails with a clear
@@ -1113,11 +1145,15 @@ pub(crate) fn build_mxlsink(
 /// `None` returns the bare `mxlsrc` and the outer bin's ghost pad
 /// reflects whatever `mxlsrc` advertises (broad template until the
 /// first CAPS event flows).
+///
+/// When `capsfilter_caps` is `Some`, a `capsfilter` holding it ends the
+/// chain, inside the same `Bin`.
 pub(crate) fn build_mxlsrc(
     domain_path: &str,
     flow_id: &str,
     format: FlowFormat,
     advertise_caps: Option<&gst::Caps>,
+    capsfilter_caps: Option<&gst::Caps>,
 ) -> Result<MxlSrcChain, anyhow::Error> {
     require_mxl_factory("mxlsrc")?;
     let prop = match format {
@@ -1140,33 +1176,42 @@ pub(crate) fn build_mxlsrc(
         })
         .with_code(gst::CoreError::MissingPlugin)?;
 
-    let Some(caps) = advertise_caps else {
+    if advertise_caps.is_none() && capsfilter_caps.is_none() {
         return Ok(MxlSrcChain {
             bin: mxlsrc.clone(),
             transport: mxlsrc,
         });
-    };
+    }
 
-    let capssetter = gst::ElementFactory::make("capssetter")
-        .name("nmossrc-caps")
-        .property("caps", caps)
-        .build()
-        .map_err(|e| anyhow!("instantiating `capssetter` for nmossrc caps advertisement: {e}"))
-        .with_code(gst::CoreError::MissingPlugin)?;
     let bin = gst::Bin::with_name("nmossrc-inner");
-    bin.add_many([&mxlsrc, &capssetter])
-        .map_err(|e| anyhow!("adding mxlsrc + capssetter to inner bin: {e}"))?;
-    mxlsrc
-        .link(&capssetter)
-        .with_context(|| "linking mxlsrc to inner capssetter")?;
-    let capssetter_src = capssetter
-        .static_pad("src")
-        .ok_or_else(|| anyhow!("capssetter missing src pad"))?;
+    bin.add(&mxlsrc)
+        .map_err(|e| anyhow!("adding mxlsrc to inner bin: {e}"))?;
+    let mut tail = mxlsrc.clone();
+    if let Some(caps) = advertise_caps {
+        let capssetter = gst::ElementFactory::make("capssetter")
+            .name("nmossrc-caps")
+            .property("caps", caps)
+            .build()
+            .map_err(|e| anyhow!("instantiating `capssetter` for nmossrc caps advertisement: {e}"))
+            .with_code(gst::CoreError::MissingPlugin)?;
+        bin.add(&capssetter)
+            .map_err(|e| anyhow!("adding capssetter to inner bin: {e}"))?;
+        mxlsrc
+            .link(&capssetter)
+            .with_context(|| "linking mxlsrc to inner capssetter")?;
+        tail = capssetter;
+    }
+    let tail_src = match capsfilter_caps {
+        Some(caps) => append_src_capsfilter(&bin, &tail, caps)?,
+        None => tail
+            .static_pad("src")
+            .ok_or_else(|| anyhow!("`{}` missing src pad", tail.name()))?,
+    };
     let ghost = gst::GhostPad::builder(gst::PadDirection::Src)
         .name("src")
         .build();
     ghost
-        .set_target(Some(&capssetter_src))
+        .set_target(Some(&tail_src))
         .map_err(|e| anyhow!("setting inner ghost src target: {e}"))?;
     ghost
         .set_active(true)
@@ -1623,10 +1668,14 @@ fn multicast_iface_name(destination_ip: &str, interface_ip: Option<&str>) -> Opt
 ///   never made sense) plus a separate boolean
 ///   `source-filter-exclusive` which we leave at its default
 ///   `false` for NMOS's single-source-IP include case.
+///
+/// When `capsfilter_caps` is `Some`, a `capsfilter` holding it ends the
+/// chain.
 pub(crate) fn build_udpsrc(
     media: &UdpMedia,
     variant: UdpVariant,
     advertise_caps: Option<&gst::Caps>,
+    capsfilter_caps: Option<&gst::Caps>,
 ) -> Result<UdpSrcChain, anyhow::Error> {
     let rtp_s = media
         .rtp_caps
@@ -1699,10 +1748,8 @@ pub(crate) fn build_udpsrc(
         .link(&depayloader)
         .with_context(|| "linking udpsrc to depayloader")?;
 
-    let tail_src_pad = match capssetter_caps {
-        None => depayloader
-            .static_pad("src")
-            .ok_or_else(|| anyhow!("depayloader `{depayloader_factory}` missing src pad"))?,
+    let tail = match capssetter_caps {
+        None => depayloader.clone(),
         Some(caps) => {
             // For consistent "minimal essence advertisement" across
             // transports that need or tolerate it, use `capssetter`
@@ -1726,9 +1773,14 @@ pub(crate) fn build_udpsrc(
             depayloader
                 .link(&tail)
                 .with_context(|| format!("linking depayloader to tail {tail_factory}"))?;
-            tail.static_pad("src")
-                .ok_or_else(|| anyhow!("tail {tail_factory} missing src pad"))?
+            tail
         }
+    };
+    let tail_src_pad = match capsfilter_caps {
+        Some(caps) => append_src_capsfilter(&bin, &tail, caps)?,
+        None => tail
+            .static_pad("src")
+            .ok_or_else(|| anyhow!("`{}` missing src pad", tail.name()))?,
     };
 
     let ghost = gst::GhostPad::builder(gst::PadDirection::Src)
@@ -1958,9 +2010,13 @@ fn set_nvdsudp_ptp_src_from_sdp(
 /// Build the inner DeepStream Rivermax source for `nmossrc` when
 /// `transport=nvdsudp`. Mode 3: built-in ST 2110-20/30/40 depacketization.
 /// No external depayloader.
+///
+/// When `capsfilter_caps` is `Some`, the chain is a `Bin` named
+/// `nmossrc-inner` holding `nvdsudpsrc ! capsfilter`.
 pub(crate) fn build_nvdsudpsrc(
     media: &UdpMedia,
     sdp_text: &str,
+    capsfilter_caps: Option<&gst::Caps>,
 ) -> Result<NvDsUdpSrcChain, anyhow::Error> {
     require_nvdsudp_factory("nvdsudpsrc")?;
     // `nvdsudpsrc`'s src pad is `ANY` and can't advertise the per-frame
@@ -2039,8 +2095,29 @@ pub(crate) fn build_nvdsudpsrc(
         }
     }
 
+    let Some(caps) = capsfilter_caps else {
+        return Ok(NvDsUdpSrcChain {
+            bin: src.clone(),
+            transport: src,
+        });
+    };
+    let bin = gst::Bin::with_name("nmossrc-inner");
+    bin.add(&src)
+        .map_err(|e| anyhow!("adding nvdsudpsrc to inner bin: {e}"))?;
+    let tail_src = append_src_capsfilter(&bin, &src, caps)?;
+    let ghost = gst::GhostPad::builder(gst::PadDirection::Src)
+        .name("src")
+        .build();
+    ghost
+        .set_target(Some(&tail_src))
+        .map_err(|e| anyhow!("setting inner ghost src target: {e}"))?;
+    ghost
+        .set_active(true)
+        .map_err(|e| anyhow!("activating inner ghost src: {e}"))?;
+    bin.add_pad(&ghost)
+        .map_err(|e| anyhow!("adding ghost src to inner bin: {e}"))?;
     Ok(NvDsUdpSrcChain {
-        bin: src.clone(),
+        bin: bin.upcast(),
         transport: src,
     })
 }
@@ -2940,7 +3017,7 @@ mod tests {
 
     #[test]
     fn build_udpsrc_video_v1_uses_rtpvrawdepay_and_udpsrc() {
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("V1 video receiver chain must construct");
         let bin = chain
             .bin
@@ -2973,7 +3050,7 @@ mod tests {
 
     #[test]
     fn build_udpsrc_audio_l24_uses_rtpl24depay() {
-        let chain = build_udpsrc(&audio_l24_ptime_media(), UdpVariant::V1, None)
+        let chain = build_udpsrc(&audio_l24_ptime_media(), UdpVariant::V1, None, None)
             .expect("L24 audio receiver chain must construct");
         let bin = chain
             .bin
@@ -2995,7 +3072,7 @@ mod tests {
              encoding-params=(string)2,payload=97",
         )
         .expect("static rtp caps parse");
-        let chain = build_udpsrc(&media, UdpVariant::V1, None)
+        let chain = build_udpsrc(&media, UdpVariant::V1, None, None)
             .expect("L16 audio receiver chain must construct");
         let bin = chain
             .bin
@@ -3013,6 +3090,7 @@ mod tests {
         let chain = build_udpsrc(
             &multicast_udp_media_with_loopback_iface(),
             UdpVariant::V1,
+            None,
             None,
         )
         .expect("multicast receiver chain must construct");
@@ -3035,7 +3113,7 @@ mod tests {
         let mut media = minimal_udp_media();
         media.primary.destination_ip = "192.0.2.50".to_owned();
         media.primary.interface_ip = Some("127.0.0.1".to_owned());
-        let chain = build_udpsrc(&media, UdpVariant::V1, None)
+        let chain = build_udpsrc(&media, UdpVariant::V1, None, None)
             .expect("unicast receiver chain must construct");
         let bin = chain
             .bin
@@ -3049,8 +3127,8 @@ mod tests {
     fn build_udpsrc_pins_ssm_source_filter_via_multicast_source() {
         let mut media = multicast_udp_media_with_loopback_iface();
         media.primary.source_ip = Some("192.0.2.100".to_owned());
-        let chain =
-            build_udpsrc(&media, UdpVariant::V1, None).expect("SSM receiver chain must construct");
+        let chain = build_udpsrc(&media, UdpVariant::V1, None, None)
+            .expect("SSM receiver chain must construct");
         let bin = chain
             .bin
             .downcast::<gst::Bin>()
@@ -3069,7 +3147,7 @@ mod tests {
         let mut media = minimal_udp_media();
         media.primary.destination_ip = "192.0.2.50".to_owned();
         media.primary.source_ip = Some("192.0.2.100".to_owned());
-        let chain = build_udpsrc(&media, UdpVariant::V1, None)
+        let chain = build_udpsrc(&media, UdpVariant::V1, None, None)
             .expect("unicast receiver chain must construct");
         let bin = chain
             .bin
@@ -3097,7 +3175,7 @@ mod tests {
         let advertise =
             gst::Caps::from_str("video/x-raw,format=UYVP,width=1920,height=1080,framerate=50/1")
                 .unwrap();
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, Some(&advertise))
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, Some(&advertise), None)
             .expect("V1 video receiver chain with advertise_caps must construct");
         let bin = chain
             .bin
@@ -3128,8 +3206,13 @@ mod tests {
             "audio/x-raw,format=S24BE,rate=48000,channels=2,layout=interleaved",
         )
         .unwrap();
-        let chain = build_udpsrc(&audio_l24_ptime_media(), UdpVariant::V1, Some(&advertise))
-            .expect("audio receiver chain with advertise_caps must construct");
+        let chain = build_udpsrc(
+            &audio_l24_ptime_media(),
+            UdpVariant::V1,
+            Some(&advertise),
+            None,
+        )
+        .expect("audio receiver chain with advertise_caps must construct");
         let bin = chain
             .bin
             .downcast::<gst::Bin>()
@@ -3154,7 +3237,7 @@ mod tests {
             "application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96",
         )
         .expect("static rtp caps parse");
-        let err = build_udpsrc(&media, UdpVariant::V1, None).expect_err(
+        let err = build_udpsrc(&media, UdpVariant::V1, None, None).expect_err(
             "H264 must be rejected (today only RAW/JXSV/L24/L16/SMPTE291 are supported)",
         );
         let msg = format!("{err:#}");
@@ -3169,7 +3252,7 @@ mod tests {
         if !rtpsmpte291_available() {
             return;
         }
-        let chain = build_udpsrc(&anc_smpte291_media(), UdpVariant::V1, None)
+        let chain = build_udpsrc(&anc_smpte291_media(), UdpVariant::V1, None, None)
             .expect("ANC receiver chain must construct when rtpsmpte291depay is available");
         let bin = chain
             .bin
@@ -3191,7 +3274,7 @@ mod tests {
         // Even when a constrained receiver supplies advertise_caps,
         // `rtpjxsvdepay` owns the `image/x-jxsc` src caps; no
         // `capssetter` tail is inserted.
-        let chain = build_udpsrc(&media, UdpVariant::V1, Some(&media.caps))
+        let chain = build_udpsrc(&media, UdpVariant::V1, Some(&media.caps), None)
             .expect("JPEG XS receiver chain must construct when rtpjxsvdepay is available");
         let bin = chain
             .bin
@@ -3209,6 +3292,82 @@ mod tests {
         );
     }
 
+    /// `bin` ends in `nmossrc-capsfilter` holding `caps`, linked after
+    /// the element named `prev`, and ghosted as the bin's src pad.
+    fn assert_capsfilter_tail(bin: &gst::Bin, caps: &gst::Caps, prev: &str) {
+        let capsfilter = child(bin, "nmossrc-capsfilter");
+        assert_eq!(capsfilter.factory().unwrap().name(), "capsfilter");
+        assert_eq!(capsfilter.property::<gst::Caps>("caps"), *caps);
+        let upstream = capsfilter
+            .static_pad("sink")
+            .and_then(|pad| pad.peer())
+            .and_then(|pad| pad.parent_element())
+            .expect("capsfilter sink pad is linked");
+        assert_eq!(upstream.name(), prev);
+        let target = bin
+            .static_pad("src")
+            .and_then(|pad| pad.downcast::<gst::GhostPad>().ok())
+            .and_then(|ghost| ghost.target())
+            .expect("bin src pad is a ghost pad with a target");
+        assert_eq!(target, capsfilter.static_pad("src").unwrap());
+    }
+
+    #[test]
+    fn build_udpsrc_with_capsfilter_caps_ends_in_capsfilter_after_capssetter() {
+        init_gst();
+        let media = minimal_udp_media();
+        let chain = build_udpsrc(&media, UdpVariant::V1, Some(&media.caps), Some(&media.caps))
+            .expect("V1 video receiver chain with capsfilter_caps must construct");
+        let bin = chain.bin.downcast::<gst::Bin>().expect("Bin");
+        assert_capsfilter_tail(&bin, &media.caps, "nmossrc-caps");
+    }
+
+    #[test]
+    fn build_udpsrc_jxsv_with_capsfilter_caps_ends_in_capsfilter_after_depayloader() {
+        if !rtpjxsv_available() {
+            return;
+        }
+        let media = jxsv_media();
+        let chain = build_udpsrc(&media, UdpVariant::V1, Some(&media.caps), Some(&media.caps))
+            .expect("JPEG XS receiver chain with capsfilter_caps must construct");
+        let bin = chain.bin.downcast::<gst::Bin>().expect("Bin");
+        assert_capsfilter_tail(&bin, &media.caps, "nmossrc-depayloader");
+    }
+
+    #[test]
+    fn build_mxlsrc_with_capsfilter_caps_ends_in_capsfilter_after_capssetter() {
+        init_gst();
+        if gst::ElementFactory::find("mxlsrc").is_none() {
+            return;
+        }
+        let caps = mxl_advertise_caps();
+        let chain = build_mxlsrc(
+            "/tmp/domain",
+            "00000000-0000-0000-0000-000000000006",
+            FlowFormat::Video,
+            Some(&caps),
+            Some(&caps),
+        )
+        .expect("mxlsrc chain with capsfilter_caps must construct");
+        let bin = chain.bin.downcast::<gst::Bin>().expect("Bin");
+        assert_eq!(bin.name(), "nmossrc-inner");
+        assert_capsfilter_tail(&bin, &caps, "nmossrc-caps");
+    }
+
+    #[test]
+    fn build_nvdsudpsrc_with_capsfilter_caps_is_inner_bin() {
+        if !nvdsudp_available() {
+            return;
+        }
+        let media = anc_smpte291_media();
+        let chain = build_nvdsudpsrc(&media, ANC_NVDSUDP_SDP, Some(&media.caps))
+            .expect("nvdsudpsrc chain with capsfilter_caps must construct");
+        let bin = chain.bin.clone().downcast::<gst::Bin>().expect("Bin");
+        assert_eq!(bin.name(), "nmossrc-inner");
+        assert_eq!(chain.transport.parent().as_ref(), Some(bin.upcast_ref()));
+        assert_capsfilter_tail(&bin, &media.caps, "nmossrc-nvdsudp");
+    }
+
     #[test]
     fn build_udpsrc_anc_works_with_both_udp_variants() {
         if !rtpsmpte291_available() {
@@ -3220,9 +3379,10 @@ mod tests {
         // accidentally route ANC down a variant-suffixed path that
         // doesn't exist.
         for variant in [UdpVariant::V1, UdpVariant::V2] {
-            let chain = build_udpsrc(&anc_smpte291_media(), variant, None).unwrap_or_else(|e| {
-                panic!("ANC receiver chain must construct for {variant:?}: {e:#}")
-            });
+            let chain =
+                build_udpsrc(&anc_smpte291_media(), variant, None, None).unwrap_or_else(|e| {
+                    panic!("ANC receiver chain must construct for {variant:?}: {e:#}")
+                });
             let bin = chain
                 .bin
                 .downcast::<gst::Bin>()
@@ -3287,8 +3447,8 @@ mod tests {
         if !nvdsudp_available() {
             return;
         }
-        let chain =
-            build_nvdsudpsrc(&anc_smpte291_media(), ANC_NVDSUDP_SDP).expect("ANC nvdsudpsrc chain");
+        let chain = build_nvdsudpsrc(&anc_smpte291_media(), ANC_NVDSUDP_SDP, None)
+            .expect("ANC nvdsudpsrc chain");
         assert_eq!(chain.transport.property::<u32>("header-size"), 20);
     }
 
@@ -3300,7 +3460,7 @@ mod tests {
         let mut media = anc_smpte291_media();
         media.primary.interface_ip = Some("192.0.2.11".to_owned());
         let sdp = format!("{ANC_NVDSUDP_SDP}a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n",);
-        let chain = build_nvdsudpsrc(&media, &sdp).expect("nvdsudpsrc chain");
+        let chain = build_nvdsudpsrc(&media, &sdp, None).expect("nvdsudpsrc chain");
         assert_eq!(
             chain.transport.property::<String>("ptp-src"),
             "192.0.2.11",
@@ -3336,7 +3496,7 @@ mod tests {
         media.primary.source_ip = Some("192.0.2.30".to_owned());
         assert!(media.primary.receiver_interface_ip().is_none());
         let sdp = format!("{ANC_NVDSUDP_SDP}a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n",);
-        let chain = build_nvdsudpsrc(&media, &sdp).expect("nvdsudpsrc chain");
+        let chain = build_nvdsudpsrc(&media, &sdp, None).expect("nvdsudpsrc chain");
         assert!(
             chain
                 .transport
@@ -3353,7 +3513,7 @@ mod tests {
         // pins the "V2 dispatch never fails when V1 is present"
         // semantic and accepts either factory so it stays valid
         // whether or not the V2 sibling is installed.
-        let chain = build_udpsrc(&audio_l24_ptime_media(), UdpVariant::V2, None).expect(
+        let chain = build_udpsrc(&audio_l24_ptime_media(), UdpVariant::V2, None, None).expect(
             "V2 L24 receiver must construct (picks `rtpL24depay2` if present, else `rtpL24depay`)",
         );
         let bin = chain
@@ -3420,7 +3580,7 @@ mod tests {
         if !udpsrc2_available() {
             return;
         }
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V2, None)
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V2, None, None)
             .expect("V2 receiver must construct against udpsrc2");
         let bin = chain
             .bin
@@ -3487,7 +3647,7 @@ mod tests {
         }
         let mut media = multicast_udp_media_with_loopback_iface();
         media.primary.source_ip = Some("192.0.2.100".to_owned());
-        let chain = build_udpsrc(&media, UdpVariant::V2, None)
+        let chain = build_udpsrc(&media, UdpVariant::V2, None, None)
             .expect("V2 SSM receiver chain must construct");
         let bin = chain
             .bin
@@ -3530,7 +3690,7 @@ mod tests {
         let mut media = minimal_udp_media();
         media.primary.destination_ip = "192.0.2.50".to_owned();
         media.primary.source_ip = Some("192.0.2.100".to_owned());
-        let chain = build_udpsrc(&media, UdpVariant::V2, None)
+        let chain = build_udpsrc(&media, UdpVariant::V2, None, None)
             .expect("V2 unicast receiver chain must construct");
         let bin = chain
             .bin
@@ -3565,7 +3725,7 @@ mod tests {
 
     #[test]
     fn build_udpsrc_returns_chain_with_distinct_transport_and_depay() {
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("V1 video receiver chain must construct");
         assert_ne!(chain.transport.as_ptr(), chain.depay.as_ptr());
         assert_ne!(chain.transport.as_ptr(), chain.bin.as_ptr());
@@ -3600,6 +3760,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000002",
             FlowFormat::Video,
             None,
+            None,
         )
         .expect("bare mxlsrc chain must construct when factory is present");
         assert_eq!(chain.bin.as_ptr(), chain.transport.as_ptr());
@@ -3617,6 +3778,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000003",
             FlowFormat::Video,
             Some(&advertise),
+            None,
         ) else {
             // mxlsrc is present but pad templates may not accept the
             // synthetic UYVP caps in every test environment.
@@ -3636,7 +3798,7 @@ mod tests {
         let udp_sink = build_udpsink(&minimal_udp_media(), UdpVariant::V1)
             .expect("udp sink chain must construct");
         assert_eq!(udp_sink.transport.factory().unwrap().name(), "udpsink",);
-        let udp_src = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let udp_src = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("udp src chain must construct");
         assert_eq!(udp_src.transport.factory().unwrap().name(), "udpsrc",);
         if gst::ElementFactory::find("mxlsink").is_some() {
@@ -3653,6 +3815,7 @@ mod tests {
                 "/tmp/domain",
                 "00000000-0000-0000-0000-000000000005",
                 FlowFormat::Video,
+                None,
                 None,
             )
             .expect("mxlsrc chain must construct");
@@ -3760,7 +3923,7 @@ mod tests {
 
     #[test]
     fn nmossrc_depay_properties_apply_to_depayloader_on_chain_build() {
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("udp src chain must construct");
         let mut props = gst::Structure::new_empty("properties");
         props.set("max-reorder", 200i32);
@@ -3773,12 +3936,12 @@ mod tests {
         init_gst();
         let mut props = gst::Structure::new_empty("properties");
         props.set("buffer-size", 26214400i32);
-        let chain1 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain1 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("first chain must construct");
         apply_udp_src_inner_properties(test_log_cat(), "nmossrc", &chain1, Some(&props), None);
         assert_eq!(chain1.transport.property::<i32>("buffer-size"), 26214400);
 
-        let chain2 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain2 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("second chain must construct");
         apply_udp_src_inner_properties(test_log_cat(), "nmossrc", &chain2, Some(&props), None);
         assert_ne!(chain1.transport.as_ptr(), chain2.transport.as_ptr());
@@ -3794,12 +3957,12 @@ mod tests {
         let default_buffer_size = default_udpsrc.property::<i32>("buffer-size");
         let mut props = gst::Structure::new_empty("properties");
         props.set("buffer-size", 26214400i32);
-        let chain1 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain1 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("first chain must construct");
         apply_udp_src_inner_properties(test_log_cat(), "nmossrc", &chain1, Some(&props), None);
         assert_eq!(chain1.transport.property::<i32>("buffer-size"), 26214400);
 
-        let chain2 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None)
+        let chain2 = build_udpsrc(&minimal_udp_media(), UdpVariant::V1, None, None)
             .expect("second chain must construct");
         apply_udp_src_inner_properties(test_log_cat(), "nmossrc", &chain2, None, None);
         assert_eq!(
@@ -3814,7 +3977,7 @@ mod tests {
             return;
         }
         // An untyped integer parses as `int`; `udpsrc2` declares `buffer-size` as `uint`.
-        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V2, None)
+        let chain = build_udpsrc(&minimal_udp_media(), UdpVariant::V2, None, None)
             .expect("udp2 src chain must construct");
         let props =
             gst::Structure::from_str("properties,buffer-size=26214400").expect("props parse");

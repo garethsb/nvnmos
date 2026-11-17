@@ -15,6 +15,7 @@ use super::{
 };
 use crate::domain::{self, DomainId};
 use crate::flow_def::{self, FlowDefBuildInput, FlowDefOverrides, ValueOrigin};
+use crate::sdp::EssenceCrossCheckMode;
 use crate::types::FlowFormat;
 
 /// Read the NMOS resource name from a flow_def transport file.
@@ -283,6 +284,11 @@ pub(super) fn resolve_inner_config_mxl(
     )
     .with_context(|| format!("{element}: resolving MXL flow id / format"))
     .with_code(gst::ResourceError::Settings)?;
+    if let Some(text) = transport_file.as_deref() {
+        flow_def::cross_check_essence(settings.caps.as_ref(), text, EssenceCrossCheckMode::Full)
+            .with_context(|| format!("{element}: cross-checking `caps` against transport file"))
+            .with_code(gst::ResourceError::Settings)?;
+    }
     log_flow_origin(cat, "mxl-flow-id", flow.id_origin);
     log_flow_origin(cat, "caps format", flow.format_origin);
     let inner = decide_inner_config_mxl(settings, &flow, transport_file.as_deref());
@@ -441,6 +447,29 @@ pub(super) fn resolve_activation_inner_mxl(
                 }));
             }
         }
+    }
+
+    // An unconstrained receiver's `caps` are a hint, so only the format
+    // family is checked against its activation transport file.
+    let mode = if settings.side == Side::Receiver
+        && flow_def::indicates_unconstrained_receiver_caps(transport_file).unwrap_or(false)
+    {
+        EssenceCrossCheckMode::FormatFamilyOnly
+    } else {
+        EssenceCrossCheckMode::Full
+    };
+    if let Err(e) = flow_def::cross_check_essence(settings.caps.as_ref(), transport_file, mode) {
+        return Err(Box::new(ActivationPlan {
+            inner: InnerConfig::Fake {
+                kind: FakeKind::Misconfigured,
+                detail: "activation transport file essence mismatch".into(),
+            },
+            ack: ActivationAck::Failure {
+                reason: format!(
+                    "{element}: cross-checking `caps` against activation transport file: {e}"
+                ),
+            },
+        }));
     }
 
     // Build the real inner chain (or a fake one if the flow is still
@@ -656,7 +685,7 @@ mod tests {
             &req(
                 Side::Receiver,
                 Some(
-                    r#"{"id":"00000000-0000-0000-0000-000000000001","format":"urn:x-nmos:format:data"}"#,
+                    r#"{"id":"00000000-0000-0000-0000-000000000001","format":"urn:x-nmos:format:data","media_type":"video/smpte291","grain_rate":{"numerator":30,"denominator":1}}"#,
                 ),
             ),
         );
@@ -715,7 +744,7 @@ mod tests {
             &cat(),
             "nmossrc",
             &s,
-            &req(Side::Receiver, Some(&video_flow_def(FLOW_ID_A))),
+            &req(Side::Receiver, Some(&v210_flow_def(FLOW_ID_A, 1920, 1080))),
         );
         match plan.inner {
             InnerConfig::Real(TransportConfig::Mxl {
@@ -765,7 +794,7 @@ mod tests {
                 &cat(),
                 "nmossrc",
                 &s,
-                &req(Side::Receiver, Some(&video_flow_def(FLOW_ID_A))),
+                &req(Side::Receiver, Some(&v210_flow_def(FLOW_ID_A, 1920, 1080))),
             )
         }
 
@@ -883,7 +912,7 @@ mod tests {
             ..settings(Side::Receiver)
         };
         let flow_def = format!(
-            r#"{{"id":"{FLOW_ID_A}","format":"urn:x-nmos:format:video","tags":{{"urn:x-nvnmos:tag:mxl-domain-id":[""]}}}}"#
+            r#"{{"id":"{FLOW_ID_A}","format":"urn:x-nmos:format:video","media_type":"video/v210","grain_rate":{{"numerator":50,"denominator":1}},"frame_width":1920,"frame_height":1080,"tags":{{"urn:x-nvnmos:tag:mxl-domain-id":[""]}}}}"#
         );
         let plan =
             make_activation_plan(&cat(), "nmossrc", &s, &req(Side::Receiver, Some(&flow_def)));
@@ -941,6 +970,107 @@ mod tests {
             make_activation_plan(&cat(), "nmossink", &s, &req(Side::Sender, Some("not json")));
         assert!(matches!(plan.inner, InnerConfig::Fake { .. }));
         assert!(matches!(plan.ack, ActivationAck::Failure { .. }));
+    }
+
+    mod essence_check {
+        use super::*;
+
+        const UNCONSTRAINED_TAG: &str = r#""tags":{"urn:x-nvnmos:tag:caps":[""]}"#;
+
+        fn unconstrained(flow_def: &str) -> String {
+            let open = flow_def.strip_suffix('}').expect("flow def object");
+            format!("{open},{UNCONSTRAINED_TAG}}}")
+        }
+
+        fn activation_failure_reason(result: Result<InnerConfig, Box<ActivationPlan>>) -> String {
+            match result {
+                Err(plan) => match plan.ack {
+                    ActivationAck::Failure { reason } => reason,
+                    ActivationAck::Success => panic!("expected failure ack, got Success"),
+                },
+                Ok(inner) => panic!("expected activation failure, got {inner:?}"),
+            }
+        }
+
+        #[test]
+        fn setup_with_mismatching_transport_file_fails() {
+            let s = CommonSettings {
+                mxl_flow_id: FLOW_ID_A.to_owned(),
+                caps: Some(video_caps()),
+                ..settings(Side::Sender)
+            };
+            let err = resolve_inner_config_mxl(
+                &cat(),
+                "nmossink",
+                &s,
+                Some(v210_flow_def(FLOW_ID_A, 1280, 720)),
+            )
+            .expect_err("caps property and transport file shapes differ");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("1920") && message.contains("1280"),
+                "error must name both shapes: {message}"
+            );
+        }
+
+        #[test]
+        fn activation_with_mismatching_flow_def_fails() {
+            let s = CommonSettings {
+                mxl_flow_id: FLOW_ID_A.to_owned(),
+                caps: Some(video_caps()),
+                ..settings(Side::Sender)
+            };
+            let reason = activation_failure_reason(resolve_activation_inner_mxl(
+                &cat(),
+                "nmossink",
+                &s,
+                &v210_flow_def(FLOW_ID_A, 1280, 720),
+            ));
+            assert!(
+                reason.contains("1920") && reason.contains("1280"),
+                "reason must name both shapes: {reason}"
+            );
+        }
+
+        #[test]
+        fn activation_with_unreadable_flow_def_fails_when_caps_set() {
+            let s = CommonSettings {
+                mxl_flow_id: FLOW_ID_A.to_owned(),
+                caps: Some(video_caps()),
+                ..settings(Side::Sender)
+            };
+            let reason = activation_failure_reason(resolve_activation_inner_mxl(
+                &cat(),
+                "nmossink",
+                &s,
+                &video_flow_def(FLOW_ID_A),
+            ));
+            assert!(
+                reason.contains("media_type"),
+                "reason must include the flow definition error: {reason}"
+            );
+        }
+
+        #[test]
+        fn unconstrained_receiver_activation_skips_shape_check() {
+            let s = CommonSettings {
+                mxl_flow_id: FLOW_ID_A.to_owned(),
+                caps: Some(video_caps()),
+                ..settings(Side::Receiver)
+            };
+            for flow_def in [
+                unconstrained(&v210_flow_def(FLOW_ID_A, 1280, 720)),
+                unconstrained(&video_flow_def(FLOW_ID_A)),
+            ] {
+                match resolve_activation_inner_mxl(&cat(), "nmossrc", &s, &flow_def) {
+                    Ok(InnerConfig::Real(TransportConfig::Mxl { flow_id, .. })) => {
+                        assert_eq!(flow_id, FLOW_ID_A)
+                    }
+                    Ok(other) => panic!("expected Real(Mxl) for {flow_def}, got {other:?}"),
+                    Err(plan) => panic!("expected success for {flow_def}, got {:?}", plan.ack),
+                }
+            }
+        }
     }
 
     mod add_deferred_sender {

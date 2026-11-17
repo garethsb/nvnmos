@@ -37,6 +37,7 @@ use crate::daemon::{
 };
 use crate::inner;
 use crate::session::error::{WithCode, post_state_change_error};
+use crate::session::udp::types::UdpMedia;
 use crate::session::{
     ActivationAck, ActivationPlan, CommonSettings, InnerConfig, NodeSettings, TransportConfig,
 };
@@ -1180,7 +1181,7 @@ fn build_real_sink(
                 .ok_or_else(|| {
                     anyhow!("building real MXL sink without essence caps from the transport file")
                 })?;
-            let caps = crate::essence_caps::overlay_features(&caps, settings.caps.as_ref());
+            let caps = caps_with_property(&caps, settings)?;
             let chain = inner::build_mxlsink(domain_path, flow_id, &caps)?;
             for (property, value) in [
                 ("label", metadata.label.as_str()),
@@ -1201,7 +1202,11 @@ fn build_real_sink(
             (chain.bin, chain.transport)
         }
         TransportConfig::Udp { variant, media, .. } => {
-            let chain = inner::build_udpsink(media, *variant)?;
+            let media = UdpMedia {
+                caps: caps_with_property(&media.caps, settings)?,
+                ..media.clone()
+            };
+            let chain = inner::build_udpsink(&media, *variant)?;
             inner::apply_udp_sink_inner_properties(
                 &CAT,
                 "nmossink",
@@ -1217,12 +1222,16 @@ fn build_real_sink(
             ..
         } => {
             let sdp = transport_file.as_deref().unwrap_or("");
-            let chain = inner::build_nvdsudpsink(media, sdp)?;
+            let media = UdpMedia {
+                caps: caps_with_property(&media.caps, settings)?,
+                ..media.clone()
+            };
+            let chain = inner::build_nvdsudpsink(&media, sdp)?;
             inner::apply_nvdsudp_sink_inner_properties(
                 &CAT,
                 "nmossink",
                 &chain,
-                media,
+                &media,
                 settings.transport_properties.as_ref(),
                 settings.pay_properties.as_ref(),
             );
@@ -1237,6 +1246,27 @@ fn build_real_sink(
         transport_sink.set_property("async", false);
     }
     Ok(bin)
+}
+
+/// The caps that satisfy both the transport file's essence caps and the
+/// `caps` property, which upstream negotiated against the fake chain.
+fn caps_with_property(
+    transport_caps: &gst::Caps,
+    settings: &Settings,
+) -> Result<gst::Caps, anyhow::Error> {
+    let caps = crate::essence_caps::intersect_with_property(transport_caps, settings.caps.as_ref());
+    if caps.is_empty() {
+        return Err(anyhow!(
+            "`caps` `{}` do not intersect transport file essence caps `{transport_caps}`",
+            settings
+                .caps
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+        ))
+        .with_code(gst::CoreError::Negotiation);
+    }
+    Ok(caps)
 }
 
 fn install_initial_fake_chain(bin: &gst::Bin) -> Result<gst::GhostPad, glib::BoolError> {
@@ -1264,10 +1294,12 @@ fn fake_caps_from_settings(settings: &Settings) -> Result<Option<gst::Caps>, any
 
 /// Caps for the intermediate fake chain on real→real activations.
 ///
-/// For [`InnerConfig::Real`] RTP/UDP plans, pin essence caps from the
-/// incoming activation [`UdpMedia`] (same shape the real payloader or
-/// `nvdsudpsink` Mode 3 expects). MXL senders ignore the activation
-/// transport file for the real build — fall back to [`fake_caps_from_settings`].
+/// For [`InnerConfig::Real`] plans, pin the caps of the incoming real
+/// chain: the activation transport file's essence caps combined with the
+/// `caps` property, as [`build_real_sink`] uses them, with the audio
+/// defaults of [`crate::essence_caps::caps_from`] for fields still
+/// missing. An MXL plan without a transport file falls back to
+/// [`fake_caps_from_settings`].
 ///
 /// Keeps the fake hop aligned with the incoming real chain when element
 /// `caps` / `transport-file*` differs from the activation transport.
@@ -1277,10 +1309,25 @@ fn intermediate_fake_sink_caps(
 ) -> Result<Option<gst::Caps>, anyhow::Error> {
     match &plan.inner {
         InnerConfig::Real(TransportConfig::Udp { media, .. })
-        | InnerConfig::Real(TransportConfig::NvDsUdp { media, .. }) => Ok(Some(
-            crate::essence_caps::caps_from(&media.caps, Some(&media.rtp_caps)),
-        )),
-        InnerConfig::Real(TransportConfig::Mxl { .. }) => fake_caps_from_settings(settings),
+        | InnerConfig::Real(TransportConfig::NvDsUdp { media, .. }) => {
+            Ok(Some(crate::essence_caps::caps_from(
+                &caps_with_property(&media.caps, settings)?,
+                Some(&media.rtp_caps),
+            )))
+        }
+        InnerConfig::Real(TransportConfig::Mxl {
+            transport_file: Some(transport_file),
+            ..
+        }) => {
+            let Some(caps) = crate::session::caps_from_flow_def("nmossink", Some(transport_file))?
+            else {
+                return fake_caps_from_settings(settings);
+            };
+            Ok(Some(crate::essence_caps::caps_from(
+                &caps_with_property(&caps, settings)?,
+                None,
+            )))
+        }
         _ => fake_caps_from_settings(settings),
     }
 }
@@ -1549,24 +1596,23 @@ mod tests {
         assert_eq!(structure.name(), "video/x-raw");
         assert_eq!(structure.get::<&str>("format").ok(), Some("UYVP"));
 
-        let stale_element_caps =
-            gst::Caps::from_str("video/x-raw,format=RGB,width=640,height=480,framerate=30/1")
-                .expect("stale caps");
+        let element_caps = gst::Caps::from_str(
+            "video/x-raw,format=UYVP,width=1920,height=1080,framerate=25/1,pixel-aspect-ratio=1/1",
+        )
+        .expect("element caps");
         let settings = Settings {
-            caps: Some(stale_element_caps),
+            caps: Some(element_caps),
             ..Settings::default()
         };
         let hop_caps = intermediate_fake_sink_caps(&udp_activation_plan(NARROW_SDP), &settings)
             .expect("activation caps")
             .expect("constrained UDP must pin fake-hop caps");
+        let structure = hop_caps.structure(0).expect("structure");
+        assert_eq!(structure.get::<&str>("format").ok(), Some("UYVP"));
         assert_eq!(
-            hop_caps
-                .structure(0)
-                .expect("structure")
-                .get::<&str>("format")
-                .ok(),
-            Some("UYVP"),
-            "fake-hop caps must follow activation media, not element property",
+            structure.get::<gst::Fraction>("pixel-aspect-ratio").ok(),
+            Some(gst::Fraction::new(1, 1)),
+            "fake-hop caps must combine activation media with the element property",
         );
     }
 
@@ -1594,6 +1640,145 @@ mod tests {
             intermediate_fake_sink_caps(&plan, &settings).expect("mxl hop"),
             Some(caps),
         );
+    }
+
+    const UYVP_SDP: &str = concat!(
+        "v=0\r\n",
+        "o=- 1 0 IN IP4 192.0.2.10\r\n",
+        "s=Example\r\n",
+        "t=0 0\r\n",
+        "m=video 5004 RTP/AVP 96\r\n",
+        "c=IN IP4 239.2.2.2/64\r\n",
+        "a=rtpmap:96 raw/90000\r\n",
+        "a=fmtp:96 sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=25/1; depth=10\r\n",
+    );
+
+    fn uyvp_settings_with_par() -> Settings {
+        use std::str::FromStr;
+        Settings {
+            caps: Some(
+                gst::Caps::from_str(
+                    "video/x-raw,format=UYVP,width=1920,height=1080,framerate=25/1,\
+                     pixel-aspect-ratio=1/1",
+                )
+                .expect("caps"),
+            ),
+            ..Settings::default()
+        }
+    }
+
+    fn mxl_activation_plan(transport_file: &str) -> ActivationPlan {
+        ActivationPlan {
+            inner: InnerConfig::Real(TransportConfig::Mxl {
+                domain_path: "/dev/shm/test".to_owned(),
+                flow_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                format: crate::types::FlowFormat::Unspecified,
+                transport_file: Some(transport_file.to_owned()),
+            }),
+            ack: ActivationAck::Success,
+        }
+    }
+
+    fn assert_uyvp_with_par(caps: &gst::Caps) {
+        let s = caps.structure(0).expect("structure");
+        assert_eq!(s.get::<&str>("format").ok(), Some("UYVP"), "caps: {caps}");
+        assert_eq!(
+            s.get::<gst::Fraction>("pixel-aspect-ratio").ok(),
+            Some(gst::Fraction::new(1, 1)),
+            "caps: {caps}"
+        );
+    }
+
+    #[test]
+    fn intermediate_fake_sink_caps_udp_applies_caps_property() {
+        init_gst();
+        let caps =
+            intermediate_fake_sink_caps(&udp_activation_plan(UYVP_SDP), &uyvp_settings_with_par())
+                .expect("activation caps")
+                .expect("Some");
+        assert_uyvp_with_par(&caps);
+    }
+
+    #[test]
+    fn intermediate_fake_sink_caps_nvdsudp_applies_caps_property() {
+        init_gst();
+        let plan = ActivationPlan {
+            inner: InnerConfig::Real(TransportConfig::NvDsUdp {
+                media: crate::sdp::parse_sdp(UYVP_SDP).expect("parse sdp"),
+                transport_file: Some(UYVP_SDP.to_owned()),
+            }),
+            ack: ActivationAck::Success,
+        };
+        let caps = intermediate_fake_sink_caps(&plan, &uyvp_settings_with_par())
+            .expect("activation caps")
+            .expect("Some");
+        assert_uyvp_with_par(&caps);
+    }
+
+    #[test]
+    fn intermediate_fake_sink_caps_mxl_combines_flow_def_and_caps_property() {
+        use std::str::FromStr;
+        init_gst();
+        const FLOW_DEF: &str = r#"{
+            "format":"urn:x-nmos:format:video",
+            "media_type":"video/v210",
+            "grain_rate":{"numerator":25,"denominator":1},
+            "frame_width":1920,
+            "frame_height":1080,
+            "interlace_mode":"progressive"
+        }"#;
+        let settings = Settings {
+            caps: Some(
+                gst::Caps::from_str(
+                    "video/x-raw,format=v210,width=1920,height=1080,framerate=25/1,\
+                     pixel-aspect-ratio=1/1",
+                )
+                .expect("caps"),
+            ),
+            ..Settings::default()
+        };
+        let caps = intermediate_fake_sink_caps(&mxl_activation_plan(FLOW_DEF), &settings)
+            .expect("activation caps")
+            .expect("Some");
+        let s = caps.structure(0).expect("structure");
+        assert_eq!(
+            s.get::<&str>("interlace-mode").ok(),
+            Some("progressive"),
+            "flow definition's field: {caps}"
+        );
+        assert_eq!(
+            s.get::<gst::Fraction>("pixel-aspect-ratio").ok(),
+            Some(gst::Fraction::new(1, 1)),
+            "caps property's field: {caps}"
+        );
+    }
+
+    #[test]
+    fn intermediate_fake_sink_caps_mxl_audio_keeps_property_channel_order() {
+        use std::str::FromStr;
+        init_gst();
+        const FLOW_DEF: &str = r#"{
+            "format":"urn:x-nmos:format:audio",
+            "media_type":"audio/float32",
+            "sample_rate":{"numerator":48000,"denominator":1},
+            "channel_count":2
+        }"#;
+        let settings = Settings {
+            caps: Some(
+                gst::Caps::from_str(
+                    "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved,\
+                     channel-order=(string)\"SMPTE2110.(U02)\"",
+                )
+                .expect("caps"),
+            ),
+            ..Settings::default()
+        };
+        let caps = intermediate_fake_sink_caps(&mxl_activation_plan(FLOW_DEF), &settings)
+            .expect("activation caps")
+            .expect("Some");
+        let s = caps.structure(0).expect("structure");
+        assert_eq!(s.get::<&str>("channel-order").unwrap(), "SMPTE2110.(U02)");
+        assert!(!s.has_field("channel-mask"), "caps: {caps}");
     }
 
     #[test]

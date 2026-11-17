@@ -61,6 +61,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::domain::DomainId;
+use crate::sdp::EssenceCrossCheckMode;
 use crate::types::{CapsMode, FlowFormat};
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +138,17 @@ pub(crate) enum FlowDefError {
     FormatMismatch {
         property: FlowFormat,
         file: FlowFormat,
+    },
+    #[error(
+        "essence shape mismatch: `caps` `{caps}` does not intersect \
+         transport file essence caps `{file}`"
+    )]
+    EssenceShapeMismatch { caps: String, file: String },
+    #[error("`caps` `{caps}` cannot be checked against the transport file: {source}")]
+    EssenceUnreadable {
+        caps: String,
+        #[source]
+        source: FlowDefCapsError,
     },
     #[error("transport file top-level JSON is not an object")]
     NotAnObject,
@@ -378,6 +390,43 @@ fn resolve_format(
             file: f,
         }),
     }
+}
+
+/// Cross-check the `caps` property's essence shape against the transport
+/// file. Mirrors [`crate::sdp::cross_check_essence`] on the UDP path.
+///
+/// In [`EssenceCrossCheckMode::Full`] mode, `caps` without its caps
+/// features must intersect [`caps_from`] of the transport file, and a
+/// transport file that [`caps_from`] cannot read is a mismatch.
+/// [`EssenceCrossCheckMode::FormatFamilyOnly`] adds nothing to the format
+/// check in [`resolve_mxl_flow_meta`]. Without `caps` there is nothing to
+/// check.
+pub(crate) fn cross_check_essence(
+    caps: Option<&gst::Caps>,
+    transport_file: &str,
+    mode: EssenceCrossCheckMode,
+) -> Result<(), FlowDefError> {
+    let Some(caps) = caps else {
+        return Ok(());
+    };
+    if mode == EssenceCrossCheckMode::FormatFamilyOnly {
+        return Ok(());
+    }
+    let file_caps =
+        caps_from(transport_file).map_err(|source| FlowDefError::EssenceUnreadable {
+            caps: caps.to_string(),
+            source,
+        })?;
+    if crate::essence_caps::without_features(caps)
+        .intersect(&file_caps)
+        .is_empty()
+    {
+        return Err(FlowDefError::EssenceShapeMismatch {
+            caps: caps.to_string(),
+            file: file_caps.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// User-set properties that, when present, are spliced into a

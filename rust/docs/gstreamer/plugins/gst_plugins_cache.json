@@ -414,7 +414,7 @@
                         "writable": true
                     },
                     "caps": {
-                        "blurb": "Unpacketized media caps used to configure and advertise this Sender. When `transport-file*` is also set, it must agree with these caps.",
+                        "blurb": "Unpacketized media caps used to configure and advertise this Sender. When `transport-file*` is not set, the transport file is made from these caps. When `transport-file*` is set, it must agree with these caps. The caps constrain the sink pad caps before and after activation.",
                         "conditionally-available": false,
                         "construct": false,
                         "construct-only": false,
@@ -865,7 +865,7 @@
                         "writable": true
                     },
                     "caps": {
-                        "blurb": "Unpacketized media caps used to configure and constrain this Receiver. Required when neither `transport-file` nor `transport-file-path` is set. When `transport-file*` is also set, it must agree with these caps.",
+                        "blurb": "Unpacketized media caps used to configure and constrain this Receiver. Required when neither `transport-file` nor `transport-file-path` is set, and the transport file is then made from these caps. When `transport-file*` is also set, it must agree with these caps. The caps constrain the source pad caps before and after activation, except on an unconstrained Receiver, where they are a hint.",
                         "conditionally-available": false,
                         "construct": false,
                         "construct-only": false,

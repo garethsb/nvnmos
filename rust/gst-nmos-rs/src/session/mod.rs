@@ -168,12 +168,17 @@ pub(crate) const TRANSPORT_FILE_BLURB_RECEIVER: &str = "\
 
 pub(crate) const CAPS_BLURB_SENDER: &str = "\
     Unpacketized media caps used to configure and advertise this Sender. When \
-    `transport-file*` is also set, it must agree with these caps.";
+    `transport-file*` is not set, the transport file is made from these caps. \
+    When `transport-file*` is set, it must agree with these caps. The caps \
+    constrain the sink pad caps before and after activation.";
 
 pub(crate) const CAPS_BLURB_RECEIVER: &str = "\
     Unpacketized media caps used to configure and constrain this Receiver. \
-    Required when neither `transport-file` nor `transport-file-path` is set. \
-    When `transport-file*` is also set, it must agree with these caps.";
+    Required when neither `transport-file` nor `transport-file-path` is set, \
+    and the transport file is then made from these caps. When \
+    `transport-file*` is also set, it must agree with these caps. The caps \
+    constrain the source pad caps before and after activation, except on an \
+    unconstrained Receiver, where they are a hint.";
 
 pub(crate) const TRANSPORT_CAPS_BLURB: &str = "\
     RTP-layer settings expressed as `application/x-rtp` caps. Used only with \
@@ -294,17 +299,20 @@ pub(crate) struct CommonSettings {
     /// Optional; overrides a supplied file when non-empty and is
     /// omitted from synthesised files when empty.
     pub(crate) group_hint: String,
-    /// Essence caps. On `nmossink`, when no `transport_file*` is
-    /// supplied, synthesises a configuring transport file (MXL
-    /// `flow_def` via [`crate::flow_def::from_caps`], SDP via
-    /// [`crate::sdp::from_caps`]). On `nmossrc`, the
-    /// media-type structure name decides which `mxlsrc` flow-id slot
-    /// receives `mxl-flow-id` and the caps are pinned on the ghost
-    /// source pad so downstream caps queries see the concrete shape
-    /// the flow will carry. When `transport_file*` is supplied the
-    /// file is authoritative; for `nmossink` the caps are ignored;
-    /// for `nmossrc` the caps-derived format is cross-checked against
-    /// the file's essence fields.
+    /// Essence caps. When no `transport_file*` is supplied, they
+    /// synthesise a configuring transport file (MXL `flow_def` via
+    /// [`crate::flow_def::from_caps`], SDP via
+    /// [`crate::sdp::from_caps`]). When `transport_file*` is supplied,
+    /// the caps are cross-checked against the file's essence shape. On
+    /// `nmossrc`, the media-type structure name decides which `mxlsrc`
+    /// flow-id slot receives `mxl-flow-id`.
+    ///
+    /// The caps constrain the element's pad caps before and after
+    /// activation: the fake chain holds them, `nmossink`'s real chain
+    /// holds their intersection with the transport file's essence caps,
+    /// and a constrained `nmossrc`'s real chain ends in a `capsfilter`
+    /// holding them. On an unconstrained `nmossrc` they are a hint, and
+    /// an activation is checked against their format family only.
     pub(crate) caps: Option<gst::Caps>,
     /// Per-transport overrides (`application/x-rtp,…` shape for the
     /// RTP transports; typically empty / unused for `mxl`). Carries
@@ -504,7 +512,13 @@ pub(crate) fn fake_caps_from_settings(
     Ok(None)
 }
 
-/// MXL `flow_def` transport file → enriched essence caps (capssetter / fake chain).
+/// MXL `flow_def` transport file → essence caps for the real chain.
+///
+/// A flow definition cannot carry audio `channel-order` or `channel-mask`,
+/// so the result has neither. On the real chain, only the `caps` property
+/// supplies `channel-order`, and `nmossrc` adds `channel-mask=0x0` for more
+/// than two channels. Fake chains add the default `channel-order` with
+/// [`crate::essence_caps::caps_from`].
 pub(crate) fn caps_from_flow_def(
     element: &str,
     transport_file: Option<&str>,
@@ -512,10 +526,9 @@ pub(crate) fn caps_from_flow_def(
     let Some(text) = transport_file.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let parsed_caps = crate::flow_def::caps_from(text)
+    let caps = crate::flow_def::caps_from(text)
         .map_err(|e| anyhow::anyhow!("caps from flow-def transport file: {e}"))
         .with_code(gst::ResourceError::Settings)?;
-    let caps = crate::essence_caps::caps_from(&parsed_caps, None);
     gst::info!(
         gst::CAT_DEFAULT,
         "{element}: caps `{caps}` from transport file"
@@ -532,7 +545,8 @@ fn caps_from_transport_file(
         return Ok(None);
     }
     match transport {
-        Transport::Mxl => caps_from_flow_def(element, Some(transport_file)),
+        Transport::Mxl => Ok(caps_from_flow_def(element, Some(transport_file))?
+            .map(|caps| crate::essence_caps::caps_from(&caps, None))),
         Transport::Udp | Transport::Udp2 | Transport::NvDsUdp => {
             let media = crate::sdp::parse_sdp(transport_file)
                 .map_err(|e| anyhow::anyhow!("caps from SDP transport file: {e}"))
@@ -1519,6 +1533,14 @@ mod support {
         format!(r#"{{"id":"{id}","format":"urn:x-nmos:format:video"}}"#)
     }
 
+    /// A complete v210 flow definition at [`video_caps`]'s frame rate.
+    /// At 1920x1080 its shape matches [`video_caps`].
+    pub fn v210_flow_def(id: &str, width: i32, height: i32) -> String {
+        format!(
+            r#"{{"id":"{id}","format":"urn:x-nmos:format:video","media_type":"video/v210","grain_rate":{{"numerator":50,"denominator":1}},"frame_width":{width},"frame_height":{height}}}"#
+        )
+    }
+
     pub fn req(side: Side, transport_file: Option<&str>) -> ActivationRequest {
         ActivationRequest {
             activation_handle: "test-activation".to_owned(),
@@ -1676,7 +1698,7 @@ mod tests {
                 &cat(),
                 "nmossink",
                 &s,
-                &req(Side::Sender, Some(&video_flow_def(FLOW_ID_A))),
+                &req(Side::Sender, Some(&v210_flow_def(FLOW_ID_A, 1920, 1080))),
             );
             match plan.inner {
                 InnerConfig::Real(TransportConfig::Mxl { flow_id, .. }) => {
@@ -1991,6 +2013,42 @@ mod tests {
                     .unwrap(),
                 "SMPTE2110.(U02)",
             );
+        }
+    }
+
+    mod flow_def_audio_defaults {
+        use super::*;
+
+        const AUDIO_FLOW_DEF: &str = r#"{
+            "format":"urn:x-nmos:format:audio",
+            "media_type":"audio/float32",
+            "sample_rate":{"numerator":48000,"denominator":1},
+            "channel_count":2
+        }"#;
+
+        /// The real MXL chain gets no `channel-order` or `channel-mask`
+        /// that the flow definition cannot carry.
+        #[test]
+        fn caps_from_flow_def_has_no_channel_defaults() {
+            init_gst();
+            let caps = super::caps_from_flow_def("nmossrc", Some(AUDIO_FLOW_DEF))
+                .expect("caps from flow def")
+                .expect("Some");
+            let s = caps.structure(0).expect("structure");
+            assert!(!s.has_field("channel-order"), "caps: {caps}");
+            assert!(!s.has_field("channel-mask"), "caps: {caps}");
+        }
+
+        /// The fake chain still fills in the default `channel-order`.
+        #[test]
+        fn caps_from_transport_file_has_default_channel_order() {
+            init_gst();
+            let caps = super::caps_from_transport_file("nmossrc", Transport::Mxl, AUDIO_FLOW_DEF)
+                .expect("caps from transport file")
+                .expect("Some");
+            let s = caps.structure(0).expect("structure");
+            assert_eq!(s.get::<&str>("channel-order").unwrap(), "SMPTE2110.(ST)");
+            assert!(!s.has_field("channel-mask"), "caps: {caps}");
         }
     }
 }
