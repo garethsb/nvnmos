@@ -1966,15 +1966,15 @@ pub(crate) fn build_nvdsudpsink(
     SdpFileGuard::attach_to_element(&sink, sdp_file);
 
     // `nvdsudpsink`'s sink pad template is `ANY`. Pin advertised
-    // essence like the MXL and RTP/UDP sink chains, after filling
-    // ST-2038 `alignment=frame` that those templates already carry.
+    // essence like the MXL and RTP/UDP sink chains, after filling the
+    // ST-2038 alignments that nvdsudpsink accepts.
     let bin = gst::Bin::with_name("nmossink-nvdsudp");
     bin.add(&sink)
         .map_err(|e| anyhow!("adding nvdsudpsink to inner bin: {e}"))?;
     prepend_sink_capsfilter(
         &bin,
         &sink,
-        &packetization::with_st2038_frame_alignment(&media.caps),
+        &packetization::with_st2038_alignments(&media.caps),
     )?;
     Ok(NvDsUdpSinkChain {
         bin: bin.upcast(),
@@ -2019,27 +2019,22 @@ pub(crate) fn build_nvdsudpsrc(
     capsfilter_caps: Option<&gst::Caps>,
 ) -> Result<NvDsUdpSrcChain, anyhow::Error> {
     require_nvdsudp_factory("nvdsudpsrc")?;
-    // `nvdsudpsrc`'s src pad is `ANY` and can't advertise the per-frame
-    // grouping Mode 3 produces. Fill `alignment=frame` so a downstream
-    // `st2038combiner` sees it — the src-side counterpart of the same
-    // default `build_nvdsudpsink` applies before the shared sink capsfilter.
-    // Audio gets the receiver `channel-mask` that the capssetter carries on
-    // the other transports.
-    let caps = crate::essence_caps::with_channel_mask(&packetization::with_st2038_frame_alignment(
-        &media.caps,
-    ));
-    let pkt = packetization::from_media(media.format, &caps, &media.rtp_caps)
+    // ST-2038 caps carry no `alignment`: `nvdsudpsrc` sets the alignment of
+    // its own output. Audio gets the receiver `channel-mask` that the
+    // capssetter carries on the other transports.
+    let caps = &crate::essence_caps::with_channel_mask(&media.caps);
+    let pkt = packetization::from_media(media.format, caps, &media.rtp_caps)
         .with_code(gst::ResourceError::Settings)?;
 
     let src = if let Some(secondary) = &media.secondary {
         let streams = format!("{},{}", host_port(&media.primary), host_port(secondary));
-        nvdsudpsrc_builder(&caps)
+        nvdsudpsrc_builder(caps)
             .property("st2022-7-streams", &streams)
             .build()
             .with_context(|| format!("instantiating `nvdsudpsrc` (st2022-7-streams={streams})"))
             .with_code(gst::CoreError::MissingPlugin)?
     } else {
-        nvdsudpsrc_builder(&caps)
+        nvdsudpsrc_builder(caps)
             .property("address", &media.primary.destination_ip)
             .property("port", i32::from(media.primary.destination_port))
             .build()
@@ -3420,8 +3415,8 @@ mod tests {
         }
         let chain = build_nvdsudpsink(&anc_smpte291_media(), ANC_NVDSUDP_SDP)
             .expect("ANC nvdsudpsink chain");
-        // Shared essence capsfilter, with nvdsudp's ST-2038 alignment
-        // default applied before the pin.
+        // Shared essence capsfilter, with nvdsudp's ST-2038 alignments
+        // applied before the pin.
         assert_ne!(
             chain.bin.as_ptr(),
             chain.transport.as_ptr(),
@@ -3429,17 +3424,15 @@ mod tests {
         );
         let sink_pad = chain.bin.static_pad("sink").expect("bin sink pad");
         let advertised = sink_pad.query_caps(None);
-        assert!(
-            advertised
-                .can_intersect(&gst::Caps::from_str("meta/x-st-2038,alignment=frame").unwrap()),
-            "ANC sink bin must advertise alignment=frame, got {advertised}"
-        );
-        assert!(
-            advertised
-                .intersect(&gst::Caps::from_str("meta/x-st-2038,alignment=packet").unwrap())
-                .is_empty(),
-            "ANC sink bin must reject a non-frame peer, got {advertised}"
-        );
+        let alignments: Vec<String> = advertised
+            .structure(0)
+            .expect("advertised structure")
+            .get::<gst::List>("alignment")
+            .unwrap_or_else(|e| panic!("ANC sink bin must advertise an alignment list: {e}"))
+            .iter()
+            .map(|v| v.get::<String>().unwrap())
+            .collect();
+        assert_eq!(alignments, ["frame", "packet", "line"], "got {advertised}");
     }
 
     #[test]

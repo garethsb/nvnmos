@@ -135,15 +135,15 @@ pub(crate) fn from_media(
     }
 }
 
-/// ST 2110-40 ANC (`meta/x-st-2038`). DeepStream Mode-3 ANC is inherently
-/// per-frame, but the `nvdsudpsink`/`nvdsudpsrc` pads are `ANY` so they can't
-/// carry that grouping in negotiation; [`with_st2038_frame_alignment`]
-/// puts it on the nvdsudp sink-side capsfilter and `nvdsudpsrc` output
-/// caps. This build-time check complements them: classify the flow as ANC
-/// (drives `header-size`) and reject an *explicit* non-`frame` alignment before a
-/// chain is built. An absent alignment is fine —
-/// transport-file caps never carry the field (an explicit one can only appear
-/// when `caps` are applied directly rather than resynthesised).
+/// ST 2110-40 ANC (`meta/x-st-2038`). `nvdsudpsink` accepts `frame`,
+/// `packet` and `line` alignment, and `nvdsudpsrc` sets the alignment of
+/// its own output. Their pads are `ANY`, so [`with_st2038_alignments`] puts
+/// the accepted alignments on the nvdsudp sink-side capsfilter. This
+/// build-time check classifies the flow as ANC (drives `header-size`) and
+/// rejects any other single explicit alignment before a chain is built. An
+/// absent alignment is fine: the transport file never carries the field, so
+/// an explicit one comes only from the `caps` property. A list of
+/// alignments in the `caps` property is not checked here.
 pub(crate) fn anc_from_caps(caps: &gst::Caps) -> Result<Packetization, anyhow::Error> {
     let s = caps
         .structure(0)
@@ -155,25 +155,25 @@ pub(crate) fn anc_from_caps(caps: &gst::Caps) -> Result<Packetization, anyhow::E
         );
     }
     match s.get::<&str>("alignment") {
-        Ok("frame") | Err(_) => {}
-        Ok(other) => bail!("nvdsudp ANC requires alignment=frame, got `{other}`"),
+        Ok("frame" | "packet" | "line") | Err(_) => {}
+        Ok(other) => bail!("nvdsudp ANC requires alignment=frame, packet or line, got `{other}`"),
     }
     Ok(Packetization::Anc)
 }
 
-/// Fill `alignment=frame` on ST-2038 caps when the field is absent.
+/// Fill `alignment={ frame, packet, line }` on ST-2038 caps when the field
+/// is absent.
 ///
-/// `nvdsudpsink` / `nvdsudpsrc` pads are `ANY` and cannot advertise the
-/// per-frame grouping Mode 3 produces. An explicit non-`frame` value is
-/// left for [`anc_from_caps`] to reject rather than silently relabelled.
-/// Video and audio caps are returned unchanged.
-pub(crate) fn with_st2038_frame_alignment(caps: &gst::Caps) -> gst::Caps {
+/// `nvdsudpsink` pads are `ANY` and cannot advertise the alignments Mode 3
+/// accepts. An explicit value is kept, so an `alignment` in the `caps`
+/// property applies. Video and audio caps are returned unchanged.
+pub(crate) fn with_st2038_alignments(caps: &gst::Caps) -> gst::Caps {
     let mut out = caps.clone();
     if let Some(s) = out.make_mut().structure_mut(0)
         && s.name() == "meta/x-st-2038"
-        && s.get::<&str>("alignment").is_err()
+        && !s.has_field("alignment")
     {
-        s.set("alignment", "frame");
+        s.set("alignment", gst::List::new(["frame", "packet", "line"]));
     }
     out
 }
@@ -542,7 +542,7 @@ mod tests {
     fn anc_accepts_missing_alignment() {
         init_gst();
         // Transport-file caps omit `alignment` (a buffer-grouping detail); the
-        // classifier tolerates that — [`with_st2038_frame_alignment`] puts it
+        // classifier tolerates that — [`with_st2038_alignments`] puts it
         // on the nvdsudp graph, not here.
         let caps = gst::Caps::from_str("meta/x-st-2038,framerate=60/1").unwrap();
         let pkt = from_media(FlowFormat::Data, &caps, &gst::Caps::new_empty())
@@ -551,21 +551,33 @@ mod tests {
     }
 
     #[test]
-    fn anc_rejects_non_frame_alignment() {
+    fn anc_rejects_unknown_alignment_and_accepts_packet_and_line() {
         init_gst();
         let caps = gst::Caps::from_str("meta/x-st-2038,alignment=packets").unwrap();
         assert!(from_media(FlowFormat::Data, &caps, &gst::Caps::new_empty()).is_err());
+        for alignment in ["packet", "line"] {
+            let caps =
+                gst::Caps::from_str(&format!("meta/x-st-2038,alignment={alignment}")).unwrap();
+            let pkt = from_media(FlowFormat::Data, &caps, &gst::Caps::new_empty())
+                .unwrap_or_else(|e| panic!("alignment={alignment} must be accepted: {e:#}"));
+            assert!(matches!(pkt, Packetization::Anc));
+        }
     }
 
     #[test]
-    fn with_st2038_frame_alignment_fills_absent_and_leaves_other_fields() {
+    fn with_st2038_alignments_fills_absent_and_leaves_other_fields() {
         init_gst();
         let caps = gst::Caps::from_str("meta/x-st-2038,framerate=60/1").unwrap();
-        let out = with_st2038_frame_alignment(&caps);
-        assert_eq!(
-            out.structure(0).unwrap().get::<&str>("alignment").unwrap(),
-            "frame"
-        );
+        let out = with_st2038_alignments(&caps);
+        let alignments: Vec<String> = out
+            .structure(0)
+            .unwrap()
+            .get::<gst::List>("alignment")
+            .expect("alignment is a list")
+            .iter()
+            .map(|v| v.get::<String>().unwrap())
+            .collect();
+        assert_eq!(alignments, ["frame", "packet", "line"]);
         assert_eq!(
             out.structure(0)
                 .unwrap()
@@ -575,17 +587,30 @@ mod tests {
         );
         let video = gst::Caps::from_str("video/x-raw,format=UYVY").unwrap();
         assert_eq!(
-            with_st2038_frame_alignment(&video).to_string(),
+            with_st2038_alignments(&video).to_string(),
             video.to_string()
         );
         let explicit = gst::Caps::from_str("meta/x-st-2038,alignment=packet").unwrap();
         assert_eq!(
-            with_st2038_frame_alignment(&explicit)
+            with_st2038_alignments(&explicit)
                 .structure(0)
                 .unwrap()
                 .get::<&str>("alignment")
                 .unwrap(),
             "packet"
+        );
+    }
+
+    #[test]
+    fn with_st2038_alignments_leaves_audio_caps_unchanged() {
+        init_gst();
+        let audio = gst::Caps::from_str(
+            "audio/x-raw,format=S24BE,rate=48000,channels=2,layout=interleaved",
+        )
+        .unwrap();
+        assert_eq!(
+            with_st2038_alignments(&audio).to_string(),
+            audio.to_string()
         );
     }
 

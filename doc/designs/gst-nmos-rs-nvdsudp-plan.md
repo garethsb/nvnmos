@@ -359,3 +359,11 @@ Three layers, in precedence order:
 - **Essence caps vs NVMM** — downstream of `nmossrc` must tolerate NVMM or user inserts `nvvideoconvert`; document, don't auto-insert convert (keeps chain minimal).
 - **ANC hardware soak** — Mode 3 ANC is unit-tested against `deepstreamsdk` property semantics; Rivermax wire validation pending.
 - **Clock provider** — receiver-only pipelines fine; multi-source may need Phase 2+ clock policy (monitor in soak).
+
+## Note, 18 November 2026: ST 2110-40 alignment
+
+This document records `alignment=frame` for ANC over `nvdsudp`. That has
+changed. With the gst-nvdsudp ST 2110-40 keep-alive changes, `nvdsudpsrc`
+outputs `alignment=packet`, and `nvdsudpsink` accepts `frame`, `packet` and
+`line`. `nmossink` now advertises all three alignments on the `nvdsudp`
+chain, and `nmossrc` no longer sets an alignment on `nvdsudpsrc`'s caps.

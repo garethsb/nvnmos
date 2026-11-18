@@ -444,6 +444,21 @@ See the
 **Not yet supported on `nvdsudp`:** JPEG XS (`image/x-jxsc`) —
 available on `udp` / `udp2` only.
 
+**ST 2110-40 (`meta/x-st-2038`) alignment:** on `nvdsudp`, `nmossink`
+accepts `alignment=frame`, `packet` or `line`, and `nmossrc` outputs the
+alignment that `nvdsudpsrc` sets.
+
+- DeepStream with the gst-nvdsudp ST 2110-40 keep-alive changes:
+  `nvdsudpsink` accepts all three alignments, and `nvdsudpsrc` outputs
+  `packet`. A consumer that requires `frame`, such as
+  `nmossink transport=mxl`, needs `st2038ancmux` after `nmossrc`, with a
+  `framerate` in the caps after `st2038ancmux`.
+- DeepStream 9.2: `nvdsudpsink` accepts only `frame`, and `nvdsudpsrc`
+  outputs `frame`. Set `alignment=frame` in the `nmossink` `caps` property,
+  or, for a deferred `nmossink`, put
+  `capsfilter caps=meta/x-st-2038,alignment=frame,framerate=...` in front of
+  it.
+
 ```sh
 export DEMO_NIC_IP=203.0.113.1
 DEMO_UDP_TRANSPORT=nvdsudp ./scripts/example-pipelines/1080p25-sender-udp.sh
