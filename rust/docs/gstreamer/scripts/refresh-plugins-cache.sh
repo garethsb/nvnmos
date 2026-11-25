@@ -19,10 +19,11 @@ generator="$tools_dir/gst-plugins-doc-cache-generator.py"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$rust_root/target}"
 "$doc_root/scripts/build-plugins.sh"
+plugin_dir="$CARGO_TARGET_DIR/release"
 
 mkdir -p "$doc_root/build"
 export GST_HOTDOC_PLUGINS_SCANNER="$scanner"
-export GST_PLUGIN_PATH="$rust_root/target/release${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+export GST_PLUGIN_PATH="$plugin_dir${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
 export MESON_BUILD_ROOT="$doc_root/build"
 
 tmp_dir="$(mktemp -d)"
@@ -30,8 +31,8 @@ trap 'rm -rf "$tmp_dir"' EXIT
 export GST_REGISTRY="$tmp_dir/registry.bin"
 
 "$scanner" "$tmp_dir/scanned.json" \
-  "$rust_root/target/release/libgstnmos.so" \
-  "$rust_root/target/release/libgstavsynctest.so"
+  "$plugin_dir/libgstnmos.so" \
+  "$plugin_dir/libgstavsynctest.so"
 python3 - "$tmp_dir/scanned.json" <<'PY'
 import json
 import sys
@@ -55,8 +56,8 @@ fi
 python3 "$generator" \
   "$cache_seed" \
   "$generated_cache" \
-  "$rust_root/target/release/libgstnmos.so" \
-  "$rust_root/target/release/libgstavsynctest.so"
+  "$plugin_dir/libgstnmos.so" \
+  "$plugin_dir/libgstavsynctest.so"
 
 if cmp -s "$generated_cache" "$cache_file"; then
   echo "Plugin cache unchanged"
