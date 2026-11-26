@@ -146,6 +146,11 @@ pub struct NmosSink {
     /// the fake chain and a real inner transport chain as configuration
     /// / activations land.
     ghost: Mutex<Option<gst::GhostPad>>,
+    /// Held for each rebuild of the inner chain, and by the error recovery
+    /// for its check of the ERROR's source, so swaps run one at a time.
+    /// `ghost` is not held across a rebuild, because an inner chain may post
+    /// ERROR during it and `handle_message` locks `ghost`.
+    swap: Mutex<()>,
 }
 
 #[glib::object_subclass]
@@ -650,17 +655,35 @@ impl BinImpl for NmosSink {
         let glib_error = error.error();
         self.obj().call_async(move |sink| {
             let imp = sink.imp();
-            if imp
-                .ghost
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|ghost| inner::source_is_in_current_chain(ghost, &source))
-            {
-                let settings = imp.settings.lock().unwrap().clone();
-                match build_fake_sink_for_settings(&settings)
-                    .and_then(|fake| imp.swap_inner(sink.upcast_ref(), &fake, None))
-                {
+            // The check and the rebuild hold `swap`, so a swap cannot replace
+            // the chain between them. `swap` is released before
+            // `set_connection_active` and the WARNING, which run application
+            // code that may reach `swap_inner`.
+            let restored = {
+                let _swap = imp.swap.lock().unwrap();
+                let ghost = imp
+                    .ghost
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|ghost| inner::source_is_in_current_chain(ghost, &source));
+                ghost.map(|ghost| {
+                    let settings = imp.settings.lock().unwrap().clone();
+                    build_fake_sink_for_settings(&settings).and_then(|fake| {
+                        inner::rebuild_chain_with_opts(
+                            &CAT,
+                            sink.upcast_ref(),
+                            &ghost,
+                            &fake,
+                            "sink",
+                            inner::RebuildChainOpts::default(),
+                            None,
+                        )
+                    })
+                })
+            };
+            if let Some(restored) = restored {
+                match restored {
                     Ok(()) => {
                         gst::warning!(
                             CAT,
@@ -873,14 +896,17 @@ impl NmosSink {
         new_inner: &gst::Element,
         fallback: Option<&mut dyn FnMut() -> Result<gst::Element, anyhow::Error>>,
     ) -> Result<(), anyhow::Error> {
-        let ghost_guard = self.ghost.lock().unwrap();
-        let ghost = ghost_guard
-            .as_ref()
+        let ghost = self
+            .ghost
+            .lock()
+            .unwrap()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("nmossink ghost pad missing"))?;
+        let _swap = self.swap.lock().unwrap();
         inner::rebuild_chain_with_opts(
             &CAT,
             bin,
-            ghost,
+            &ghost,
             new_inner,
             "sink",
             inner::RebuildChainOpts::default(),
@@ -1339,6 +1365,7 @@ mod tests {
     use super::*;
     use crate::session::CommonSettings;
     use crate::test_support::init_gst;
+    use crate::test_support::state_error_element::StateErrorElement;
 
     #[test]
     fn active_property_is_read_only_and_defaults_false() {
@@ -1632,6 +1659,64 @@ mod tests {
         );
         assert!(!sink.imp().current_chain_is_real());
         assert!(!sink.property::<bool>("active"));
+    }
+
+    /// Runs [`NmosSink::swap_inner`] on another thread and panics if it has
+    /// not returned within 5 s, so a hung swap fails the test with `hang` as
+    /// the reason. The hung thread is left behind.
+    fn swap_inner_or_panic_on_hang(
+        sink: &crate::nmossink::NmosSink,
+        new_chain: &gst::Element,
+        hang: &str,
+    ) -> Result<(), anyhow::Error> {
+        const HANG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (sink, new_chain) = (sink.clone(), new_chain.clone());
+        std::thread::spawn(move || {
+            let _ = done_tx.send(sink.imp().swap_inner(sink.upcast_ref(), &new_chain, None));
+        });
+        done_rx
+            .recv_timeout(HANG_TIMEOUT)
+            .unwrap_or_else(|_| panic!("nmossink swap_inner hung for {HANG_TIMEOUT:?}: {hang}"))
+    }
+
+    /// The swap unlinks the old chain before it stops it, so an ERROR that
+    /// the old chain posts during that stop is not from the current chain.
+    #[test]
+    fn swap_error_from_old_chain_does_not_hang() {
+        init_gst();
+        let pipeline = gst::Pipeline::new();
+        let sink = glib::Object::new::<crate::nmossink::NmosSink>();
+        pipeline.add(&sink).expect("add nmossink");
+        let old = StateErrorElement::new("test-real-sink");
+        sink.imp()
+            .swap_inner(sink.upcast_ref(), old.upcast_ref(), None)
+            .expect("install real sink");
+        old.set_state(gst::State::Ready)
+            .expect("old chain to READY");
+        old.arm(gst::StateChange::ReadyToNull);
+        let fake = inner::build_fake_sink(None).expect("fake sink");
+
+        swap_inner_or_panic_on_hang(
+            &sink,
+            &fake,
+            "ERROR from the old chain's READY→NULL waited for the ghost pad lock",
+        )
+        .expect("swap to fake sink");
+
+        assert!(!sink.imp().current_chain_is_real());
+        let bus = pipeline.bus().expect("pipeline bus");
+        let message = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(2),
+                &[gst::MessageType::Error, gst::MessageType::Warning],
+            )
+            .expect("old chain's error must reach the bus");
+        assert!(
+            matches!(message.view(), gst::MessageView::Error(_)),
+            "expected the old chain's ERROR: {message:?}",
+        );
+        assert_eq!(message.src(), Some(old.upcast_ref::<gst::Object>()));
     }
 
     #[test]

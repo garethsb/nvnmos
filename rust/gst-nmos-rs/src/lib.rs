@@ -182,6 +182,117 @@ pub(crate) mod test_support {
             let _ = gst::init();
         });
     }
+
+    /// Test inner chain element with always `src` and `sink` pads, which
+    /// posts one ERROR from `change_state` on the transition it is armed for.
+    /// It is a plain `gst::Element`, so no base class posts a further ERROR.
+    pub(crate) mod state_error_element {
+        use crate::gst;
+        use gst::glib;
+        use gst::prelude::*;
+        use gst::subclass::prelude::*;
+
+        glib::wrapper! {
+            pub(crate) struct StateErrorElement(ObjectSubclass<imp::StateErrorElement>) @extends gst::Element, gst::Object;
+        }
+
+        impl StateErrorElement {
+            pub(crate) fn new(name: &str) -> Self {
+                glib::Object::builder().property("name", name).build()
+            }
+
+            /// Post one ERROR on the next `transition`.
+            pub(crate) fn arm(&self, transition: gst::StateChange) {
+                *self.imp().armed.lock().unwrap() = Some(transition);
+            }
+        }
+
+        mod imp {
+            use super::*;
+            use std::sync::{LazyLock, Mutex};
+
+            #[derive(Default)]
+            pub(crate) struct StateErrorElement {
+                pub(super) armed: Mutex<Option<gst::StateChange>>,
+            }
+
+            #[glib::object_subclass]
+            impl ObjectSubclass for StateErrorElement {
+                const NAME: &'static str = "NmosTestStateErrorElement";
+                type Type = super::StateErrorElement;
+                type ParentType = gst::Element;
+            }
+
+            impl ObjectImpl for StateErrorElement {
+                fn constructed(&self) {
+                    self.parent_constructed();
+                    let obj = self.obj();
+                    for template in obj.pad_template_list() {
+                        obj.add_pad(&gst::Pad::from_template(&template))
+                            .expect("add test pad");
+                    }
+                }
+            }
+
+            impl GstObjectImpl for StateErrorElement {}
+
+            impl ElementImpl for StateErrorElement {
+                fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+                    static M: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
+                        gst::subclass::ElementMetadata::new(
+                            "Test element that posts ERROR on a state change",
+                            "Generic",
+                            "Test double for an inner chain that fails a state change",
+                            "NVIDIA",
+                        )
+                    });
+                    Some(&*M)
+                }
+
+                fn pad_templates() -> &'static [gst::PadTemplate] {
+                    static T: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+                        [gst::PadDirection::Src, gst::PadDirection::Sink]
+                            .into_iter()
+                            .map(|direction| {
+                                let name = match direction {
+                                    gst::PadDirection::Src => "src",
+                                    _ => "sink",
+                                };
+                                gst::PadTemplate::new(
+                                    name,
+                                    direction,
+                                    gst::PadPresence::Always,
+                                    &gst::Caps::new_any(),
+                                )
+                                .unwrap()
+                            })
+                            .collect()
+                    });
+                    T.as_ref()
+                }
+
+                fn change_state(
+                    &self,
+                    transition: gst::StateChange,
+                ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+                    let fire = self
+                        .armed
+                        .lock()
+                        .unwrap()
+                        .take_if(|armed| *armed == transition)
+                        .is_some();
+                    if fire {
+                        gst::element_imp_error!(
+                            self,
+                            gst::CoreError::StateChange,
+                            ["test state change failure on {transition:?}"]
+                        );
+                    }
+                    self.parent_change_state(transition)
+                }
+            }
+        }
+    }
 }
 
 pub(crate) static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
