@@ -639,12 +639,28 @@ impl BinImpl for NmosSink {
             self.parent_handle_message(message);
             return;
         };
-        let from_current_chain = self
-            .ghost
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|ghost| inner::source_is_in_current_chain(ghost, &source));
+        let (from_current_chain, outside_data_path) = match self.ghost.lock().unwrap().as_ref() {
+            Some(ghost) => {
+                let in_chain = inner::source_is_in_current_chain(ghost, &source);
+                let from_anchor = ghost
+                    .target()
+                    .and_then(|target| target.parent_element())
+                    .is_some_and(|anchor| source == *anchor.upcast_ref::<gst::Object>());
+                (in_chain, !in_chain && !from_anchor)
+            }
+            None => (false, false),
+        };
+        if outside_data_path {
+            // A chain that a swap has unlinked or failed to link, or one left
+            // behind by a failed swap. A swap that fails reports its own failure.
+            gst::warning!(
+                CAT,
+                "nmossink dropped ERROR from `{}`, outside the data path: {}",
+                source.name(),
+                error.error()
+            );
+            return;
+        }
         if !from_current_chain {
             self.parent_handle_message(message);
             return;
@@ -1681,9 +1697,10 @@ mod tests {
     }
 
     /// The swap unlinks the old chain before it stops it, so an ERROR that
-    /// the old chain posts during that stop is not from the current chain.
+    /// the old chain posts during that stop is from a chain outside the data
+    /// path, and does not reach the application.
     #[test]
-    fn swap_error_from_old_chain_does_not_hang() {
+    fn swap_error_from_old_chain_is_contained() {
         init_gst();
         let pipeline = gst::Pipeline::new();
         let sink = glib::Object::new::<crate::nmossink::NmosSink>();
@@ -1705,18 +1722,51 @@ mod tests {
         .expect("swap to fake sink");
 
         assert!(!sink.imp().current_chain_is_real());
+        // The ERROR is posted and handled inside the swap.
+        let bus = pipeline.bus().expect("pipeline bus");
+        let message = bus.pop_filtered(&[gst::MessageType::Error]);
+        assert!(
+            message.is_none(),
+            "old chain's ERROR escaped the bin: {message:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_error_is_forwarded() {
+        init_gst();
+        let pipeline = gst::Pipeline::new();
+        let sink = glib::Object::new::<crate::nmossink::NmosSink>();
+        pipeline.add(&sink).expect("add nmossink");
+        let anchor = sink
+            .imp()
+            .ghost
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|ghost| ghost.target())
+            .and_then(|target| target.parent_element())
+            .expect("anchor");
+
+        anchor
+            .post_message(
+                gst::message::Error::builder(gst::CoreError::Failed, "test anchor failure")
+                    .src(&anchor)
+                    .build(),
+            )
+            .expect("post anchor error");
+
         let bus = pipeline.bus().expect("pipeline bus");
         let message = bus
             .timed_pop_filtered(
                 gst::ClockTime::from_seconds(2),
                 &[gst::MessageType::Error, gst::MessageType::Warning],
             )
-            .expect("old chain's error must reach the bus");
+            .expect("anchor error must reach the bus");
         assert!(
             matches!(message.view(), gst::MessageView::Error(_)),
-            "expected the old chain's ERROR: {message:?}",
+            "expected the anchor's ERROR: {message:?}",
         );
-        assert_eq!(message.src(), Some(old.upcast_ref::<gst::Object>()));
+        assert_eq!(message.src(), Some(anchor.upcast_ref::<gst::Object>()));
     }
 
     #[test]
